@@ -20,8 +20,22 @@ cat >"$STUB" <<EOF
 printf '%s\n' "\$*" >>"$OPENED"
 EOF
 chmod +x "$STUB"
-sed "s|/usr/bin/open|$STUB|" "$SRC" >"$WORK/host-opener.sh"
+SYSCTL="$WORK/sysctl-stub"
+# 16 GiB and 25% free, unless a test writes other values into these files.
+printf '17179869184\n' >"$WORK/memsize"
+printf '25\n' >"$WORK/level"
+cat >"$SYSCTL" <<EOF
+#!/bin/sh
+case "\$2" in
+    hw.memsize) cat "$WORK/memsize" ;;
+    kern.memorystatus_level) cat "$WORK/level" ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$SYSCTL"
+sed -e "s|/usr/bin/open|$STUB|" -e "s|/usr/sbin/sysctl|$SYSCTL|g" "$SRC" >"$WORK/host-opener.sh"
 grep -q "$STUB" "$WORK/host-opener.sh" || { echo "could not stub /usr/bin/open in the copy"; exit 2; }
+grep -q "$SYSCTL" "$WORK/host-opener.sh" || { echo "could not stub /usr/sbin/sysctl in the copy"; exit 2; }
 
 LOG="$WORK/home/Library/Logs/host-open.log"
 PORT=19876
@@ -140,6 +154,39 @@ for r in "$GET" 'POST /open HTTP/1.1'; do
     printf '%s' "$full" | grep -q '^X-Host-Open-Policy: 3$' && { pass=$((pass + 1)); echo "  ok    X-Host-Open-Policy on: $first"; } ||
         { fail=$((fail + 1)); echo "  FAIL  no X-Host-Open-Policy on: $first"; }
 done
+
+echo "== the free memory"
+MEM='GET /free-memory HTTP/1.1'
+mem_body() {
+    { printf '%s\r\n' "$MEM" "$@"; printf '\r\n'; } |
+        HOME="$WORK/home" HOST_OPEN_PORT=$PORT HOST_OPEN_MIN_INTERVAL=2 zsh -f "$WORK/host-opener.sh" | tr -d '\r'
+}
+: >"$LOG"
+: >"$OPENED"
+full=$(mem_body "$GOOD_HOST")
+if [[ $(printf '%s' "$full" | head -1) == 'HTTP/1.1 200 OK' && $(printf '%s' "$full" | tail -1) == '4096 MB' ]]; then
+    pass=$((pass + 1)); echo "  ok    16 GiB at 25% free answers 4096 MB"
+else fail=$((fail + 1)); echo "  FAIL  wanted 200 and 4096 MB, got:"; printf '%s\n' "$full"; fi
+printf '%s' "$full" | grep -q '^X-Host-Open-Policy: 3$' && { pass=$((pass + 1)); echo "  ok    X-Host-Open-Policy on the free memory"; } ||
+    { fail=$((fail + 1)); echo "  FAIL  no X-Host-Open-Policy on the free memory"; }
+again=$(mem_body "$GOOD_HOST" | head -1)
+[[ $again == 'HTTP/1.1 200 OK' ]] && { pass=$((pass + 1)); echo "  ok    asked again at once, it answers (no rate limit)"; } ||
+    { fail=$((fail + 1)); echo "  FAIL  a second read straight after got: $again"; }
+[[ ! -s $LOG ]] && { pass=$((pass + 1)); echo "  ok    a read is not logged"; } ||
+    { fail=$((fail + 1)); echo "  FAIL  a read was logged:"; cat "$LOG"; }
+expect "free memory: a rebound Host" '400' "$MEM" "Host: attacker.example:$PORT"
+expect "free memory: no Host" '400' "$MEM"
+expect "free memory: an Origin header (a browser)" '400' "$MEM" "$GOOD_HOST" 'Origin: http://attacker.example'
+expect "free memory: a Sec-Fetch-Mode header (a browser)" '400' "$MEM" "$GOOD_HOST" 'Sec-Fetch-Mode: cors'
+expect "free memory: POST" '400' 'POST /free-memory HTTP/1.1' "$GOOD_HOST"
+printf 'nope\n' >"$WORK/level"
+expect "free memory: sysctl unreadable is a 500" '500' "$MEM" "$GOOD_HOST"
+printf '250\n' >"$WORK/level"
+expect "free memory: a percentage over 100 is a 500" '500' "$MEM" "$GOOD_HOST"
+printf '25\n' >"$WORK/level"
+opened_mem=$(wc -l <"$OPENED" | tr -d ' ')
+[[ $opened_mem == 0 ]] && { pass=$((pass + 1)); echo "  ok    open never ran for the free memory"; } ||
+    { fail=$((fail + 1)); echo "  FAIL  open ran $opened_mem times for the free memory"; }
 
 echo "== at most one page per interval"
 rm -f "$WORK/home/Library/Logs/host-open.last"

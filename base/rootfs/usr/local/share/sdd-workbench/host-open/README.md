@@ -23,10 +23,24 @@ first that succeeds wins:
    `open <url>`.
 3. **The Plannotator VS Code extension's IPC** (`~/.plannotator/vscode-ipc.json`), as Plannotator itself would.
 
+**The Mac's free memory.** The agent also answers `GET http://host.docker.internal:19876/free-memory` with one
+line, `<MB> MB`: the Mac's memory size times the kernel's own free percentage (`kern.memorystatus_level`). A dev
+container sees only Docker's VM, but the Android emulator it drives runs on the Mac, and a Mac short of memory
+pages the emulator out. The SDD framework's Step 15 memory guard reads it through its trust dial's
+`memory-probe`:
+
+```yaml
+# specs/.orchestrator/gate-policy.yaml
+memory-probe: "curl -fsS --max-time 3 http://host.docker.internal:19876/free-memory"
+```
+
+An agent installed before this version answers that request `400`, and the guard then reads nothing and holds
+nothing. Run `install.sh` again to update it.
+
 | File | Runs on | Role |
 |---|---|---|
 | `host-open` | container | The browser Plannotator calls. Copied to `~/.local/bin/host-open` by `scripts/install-plannotator-wrapper.sh`. |
-| `macos/host-opener.sh` | Mac, started by launchd once per connection | Reads the request, applies the policy below, opens the URL. |
+| `macos/host-opener.sh` | Mac, started by launchd once per connection | Reads the request, applies the policy below, opens the URL, or answers the Mac's free memory. |
 | `macos/install.sh` | Mac, run once by hand | Installs, updates or removes the launchd agent `local.host-open`. Shows you what it will run first. |
 | `macos/test-host-opener.sh` | Mac | Tests of the agent's policy, with `open` stubbed. |
 | `test-host-open.sh` | anywhere with bash and zsh | Tests of the container-side client against the real agent script, with `curl` and `open` stubbed. |
@@ -62,6 +76,9 @@ first that succeeds wins:
 
    # A page opens on the Mac: exit code 0 and a new browser tab.
    host-open http://localhost:20001/ ; echo "exit $?"
+
+   # The Mac's free memory, for the framework's memory-probe.
+   curl -fsS --max-time 3 http://host.docker.internal:19876/free-memory   # → e.g. 4915 MB
    ```
 
    Then run `/plannotator-annotate <some file>`: the review page should open on the Mac by itself.
@@ -121,6 +138,10 @@ The policy is enforced **on the Mac** (the container is the less trusted side) a
   decryption key there) and no control characters. Past 1 MB it is moved to `host-open.log.1`, one generation, so
   a flood of refusals cannot erase the history.
 - **Every answer carries `X-Host-Open-Policy: 3`**, which `host-open` checks, so an older, weaker agent is noticed.
+- **`GET /free-memory` says one thing: how many MB the Mac has free.** It is held to the same request checks
+  (the `Host`, no browser headers), so a web page cannot read it, it opens nothing, and it is not rate limited,
+  since the framework reads it about once a minute. A successful read is not logged, so the log stays the list of
+  pages opened and requests refused.
 
 What it does **not** protect against: the agent has no authentication, so **any container on this Mac, and any
 local process, can ask it** to open a `localhost` page in the allowed range. A container can run a server on a

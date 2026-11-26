@@ -8,6 +8,12 @@
 # when asked again too soon, 500 when `open` failed. Every answer carries `X-Host-Open-Policy: 3`,
 # so the container side can tell this agent from an older one that enforces less.
 #
+# It also answers `GET /free-memory` with the Mac's free memory, `<MB> MB` on one line, for the SDD
+# framework's Step 15 memory guard (its trust dial's `memory-probe`): a dev container sees only
+# Docker's VM, and the emulator it drives runs on the Mac. The number is `hw.memsize` times the
+# kernel's own free percentage, `kern.memorystatus_level`. It is held to the same request checks as
+# `/open` below, it is not rate limited (it opens nothing), and a successful read is not logged.
+#
 # What it will open — the policy lives HERE, on the trusted side, because the caller is a dev
 # container (or anything else that can reach 127.0.0.1:$port) and so is the less trusted party:
 #   * only http(s)://localhost or http(s)://127.0.0.1 WITH a port, and that port within
@@ -52,6 +58,13 @@ trap 'kill $watchdog 2>/dev/null' EXIT
 
 respond() {
     printf 'HTTP/1.1 %s\r\nX-Host-Open-Policy: 3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
+    exit 0
+}
+
+# A 200 with one line of plain text.
+respond_text() {
+    local body="$1"$'\n'
+    printf 'HTTP/1.1 200 OK\r\nX-Host-Open-Policy: 3\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body"
     exit 0
 }
 
@@ -100,11 +113,25 @@ while IFS= read -r -t 5 line; do
     esac
 done
 
-[[ $request == 'GET /open '* ]] || { note "refused request: ${request[1,120]}"; respond '400 Bad Request'; }
+case $request in
+    'GET /open '*) route=open ;;
+    'GET /free-memory '*) route=memory ;;
+    *) note "refused request: ${request[1,120]}"; respond '400 Bad Request' ;;
+esac
 
 if [[ -n $browser || -n $odd ]] || ((seen_host != 1 || seen_url > 1)) || [[ $host != (host.docker.internal|127.0.0.1|localhost):$port ]]; then
     note "refused: not a direct request (host '${host[1,80]}'${browser:+, browser headers}${odd:+, malformed header}, ${seen_host} Host, ${seen_url} URL headers)"
     respond '400 Bad Request'
+fi
+
+if [[ $route == memory ]]; then
+    total=$(/usr/sbin/sysctl -n hw.memsize 2>/dev/null)
+    level=$(/usr/sbin/sysctl -n kern.memorystatus_level 2>/dev/null)
+    if [[ $total == <-> && $level == <-> ]] && ((level <= 100)); then
+        respond_text "$((total * level / 100 / 1048576)) MB"
+    fi
+    note "free-memory: sysctl gave '${total[1,40]}' and '${level[1,40]}'"
+    respond '500 Internal Server Error'
 fi
 
 allowed='^https?://(localhost|127\.0\.0\.1):([0-9]{1,5})(/[^[:space:][:cntrl:]]*)?$'
