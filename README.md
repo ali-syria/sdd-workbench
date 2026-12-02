@@ -9,7 +9,7 @@ ask for.
 
 | Image | Holds | Used by |
 |---|---|---|
-| `ghcr.io/ali-syria/sdd-workbench/base:1` | Debian 12; a `dev` user with sudo; git, zsh, jq, ripgrep, fzf, socat; Python 3 (stdlib only, the framework's gates); `gh`; Node.js 26 (the active LTS, one copy, no nvm); Chromium's runtime libraries, with the browser on the `/playwright-browsers` volume; Claude Code's installer, with the CLI on its own `/claude-code` volume; `host-open` (opens the Mac's browser from the container); the Plannotator wrapper | every project |
+| `ghcr.io/ali-syria/sdd-workbench/base:1` | Debian 12; a `dev` user with sudo; git, zsh, jq, ripgrep, fzf (with its key bindings), socat; tini as PID 1, so finished processes are reaped; Python 3 (stdlib only, the framework's gates); `gh`; Node.js 26 (the active LTS, one copy, no nvm); Chromium's runtime libraries, with the browser on the `/playwright-browsers` volume; Claude Code's installer, with the CLI on its own `/claude-code` volume; `host-open` (opens the Mac's browser from the container); the Plannotator wrapper | every project |
 | `ghcr.io/ali-syria/sdd-workbench/php:1` | PHP 8.5 CLI (Sury) with the Laravel scaffold's extensions, Composer, PCOV, Xdebug installed and off | `laravel` |
 | `ghcr.io/ali-syria/sdd-workbench/electron-display:1` | Xvfb and the libraries Electron needs without a screen | `electron` |
 | `ghcr.io/ali-syria/sdd-workbench/phone-tools:1` | Java 17, adb, Maestro, and `adb-bridge`, which reaches your Mac's own adb server (the emulator and every plugged-in Android phone) | `react-native` |
@@ -40,8 +40,11 @@ cannot be met. The dev-container CLI pins each image to a digest in
 The image carries Claude Code's installer. The CLI lives on the `claude-code`
 volume, mounted at `/claude-code` (`~/.local/share/claude` links there):
 
-- on a container's first start, `sdd-workbench-init` installs it (bounded by
-  `SDD_CLAUDE_INSTALL_TIMEOUT`, 900 s by default);
+- on a container's first start, `sdd-workbench-init` installs it. The start
+  waits up to `SDD_CLAUDE_INSTALL_TIMEOUT` (900 s by default); on a slower
+  link the install carries on behind the running container, and `claude`
+  waits for it. The download (about 135 MB) is kept on the volume and resumed,
+  so a restart never begins it again;
 - it updates itself in the background, as it always has, onto the volume;
 - on every start, `claude-code-ensure` points `claude` at the newest version
   the volume holds, so a rebuild or a newer base never moves it backwards.
@@ -63,6 +66,7 @@ changes its behaviour is traced at once.
 test/run.sh                          # T5 on this machine's platform: build, check, budgets
 test/run.sh --platform linux/amd64   # the other architecture, through emulation
 test/claude-code/run.sh              # Claude Code on its volume (needs the network)
+test/claude-code/offline.sh          # its resume and wait, against a local release server
 python3 tools/sdd compose --workbench ../sdd-workbench   # in a project: build from this checkout
 ```
 

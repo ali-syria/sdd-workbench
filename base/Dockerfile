@@ -44,11 +44,17 @@ RUN printf '%s\n' \
       'Acquire::https::Timeout "30";' \
       > /etc/apt/apt.conf.d/80-sdd-network
 
+# ─── fzf's shell key bindings ─────────────────────────────────────────
+# The slim image drops /usr/share/doc, and Debian ships fzf's key bindings
+# and completion there: without them every zsh start printed an error from
+# the fzf plugin, and Ctrl-R and Ctrl-T did nothing.
+RUN echo 'path-include=/usr/share/doc/fzf/examples/*' > /etc/dpkg/dpkg.cfg.d/zz-sdd-fzf
+
 # ─── System tools ─────────────────────────────────────────────────────
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg2 git git-lfs openssh-client \
       sudo less procps psmisc lsof iproute2 netcat-openbsd socat \
-      zsh fzf jq ripgrep unzip xz-utils zstd \
+      zsh fzf jq ripgrep unzip xz-utils zstd tini \
       nano vim-tiny man-db bc \
       libatomic1 \
       python3 \
@@ -110,6 +116,8 @@ RUN groupadd --gid ${USER_UID} ${USERNAME} \
  && install -o ${USERNAME} -g ${USERNAME} -m 0600 /dev/null /home/${USERNAME}/.ssh/known_hosts \
  && install -d -o ${USERNAME} -g ${USERNAME} /home/${USERNAME}/.local \
       /home/${USERNAME}/.local/bin /home/${USERNAME}/.local/share /home/${USERNAME}/.local/state \
+ && ln -s /usr/local/bin/claude-code-wait /home/${USERNAME}/.local/bin/claude \
+ && chown -h ${USERNAME}:${USERNAME} /home/${USERNAME}/.local/bin/claude \
  && ln -s /claude-code /home/${USERNAME}/.local/share/claude \
  && chown -h ${USERNAME}:${USERNAME} /home/${USERNAME}/.local/share/claude
 ENV CLAUDE_CONFIG_DIR=/claude-config
@@ -144,5 +152,7 @@ RUN sdd-workbench-plannotator-wrapper
 
 # Every start: Claude Code on its volume, the browser on its volume, then
 # whatever the container was asked to run (sleep infinity, a shell).
-ENTRYPOINT ["/usr/local/bin/sdd-workbench-init"]
+# tini is PID 1 (or a subreaper, under compose's `init: true`): `sleep`
+# reaps nothing, and finished browsers piled up as zombies until the VM swapped.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/sdd-workbench-init"]
 CMD ["sleep", "infinity"]

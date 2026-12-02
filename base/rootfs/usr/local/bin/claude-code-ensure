@@ -11,7 +11,13 @@
 #
 #   - /claude-code/.sdd-held names a version (claude-hold): link that one;
 #   - else link the newest version the volume holds;
-#   - else the volume is empty (a first start): run the installer.
+#   - else the volume is empty (a first start): download the latest release.
+#
+# The download is about 135 MB. It is kept on the volume as it arrives and
+# resumed, so a slow link or a restarted container never starts it again from
+# zero, and it is checked against the release's checksums before it is used.
+# Until a version is there, `claude` is claude-code-wait, which runs this and
+# then the CLI. One of these runs at a time per volume.
 #
 # Idempotent and quick when nothing is missing. Prints what it did.
 set -euo pipefail
@@ -21,6 +27,11 @@ VERSIONS="$VOLUME/versions"
 LAUNCHER="$HOME/.local/bin/claude"
 SHARE="$HOME/.local/share/claude"
 INSTALLER_URL="${SDD_CLAUDE_INSTALLER_URL:-https://claude.ai/install.sh}"
+RELEASES_URL="${SDD_CLAUDE_RELEASES_URL:-https://downloads.claude.ai/claude-code-releases}"
+PARTIAL="$VOLUME/.download"
+WAITER=/usr/local/bin/claude-code-wait
+# Attempts in a row that add no byte before a download is given up (for now).
+STALL_LIMIT="${SDD_CLAUDE_STALL_LIMIT:-6}"
 
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share"
 # The image links ~/.local/share/claude to the volume; a home directory that
@@ -29,6 +40,115 @@ if [ ! -L "$SHARE" ]; then
   if [ -d "$SHARE" ] && [ -z "$(ls -A "$SHARE" 2>/dev/null)" ]; then rmdir "$SHARE"; fi
   if [ ! -e "$SHARE" ]; then ln -s "$VOLUME" "$SHARE"; fi
 fi
+
+# One install at a time: the entrypoint and a waiting `claude` share the volume.
+exec 9>>"$VOLUME/.sdd-install.lock"
+if ! flock -n 9; then
+  echo "claude-code-ensure: another install is running on this volume; waiting for it"
+  while ! flock -w 10 9; do
+    got="$(du -cb "$PARTIAL"/*.zst 2>/dev/null | tail -n 1 | cut -f1 || true)"
+    echo "claude-code-ensure: still waiting ($(( ${got:-0} / 1048576 )) MB downloaded)"
+  done
+fi
+
+size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
+
+checksum_ok() { # checksum_ok <file> <sha256>
+  [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]
+}
+
+# Download <url> to <file> (<bytes> long, with that <sha256>), resuming what is
+# already there. A connection under 1 KB/s for a minute is dropped and resumed.
+fetch_resumable() { # fetch_resumable <url> <file> <bytes> <sha256>
+  local url="$1" file="$2" bytes="$3" sum="$4" before after stalls=0
+  while :; do
+    before="$(size_of "$file")"
+    if [ "$before" -ge "$bytes" ]; then
+      checksum_ok "$file" "$sum" && return 0
+      echo "claude-code-ensure: the download does not match its checksum; fetching it again"
+      rm -f "$file"
+      before=0
+      stalls=$((stalls + 1))
+    else
+      [ "$before" -eq 0 ] || echo "claude-code-ensure: resuming at $((before / 1048576)) of $((bytes / 1048576)) MB"
+      curl -fL -sS -C - --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+        -o "$file" "$url" || true
+      after="$(size_of "$file")"
+      if [ "$after" -gt "$before" ]; then stalls=0; else stalls=$((stalls + 1)); fi
+      [ "$after" -ge "$bytes" ] && continue
+    fi
+    if [ "$stalls" -ge "$STALL_LIMIT" ]; then
+      echo "claude-code-ensure: no progress after $stalls attempts; what arrived is kept for the next try" >&2
+      return 1
+    fi
+    [ "$stalls" -eq 0 ] || sleep $((stalls * 2))
+  done
+}
+
+# Put <version> on the volume. Returns 2 when the release's manifests cannot be
+# read as expected (the caller then uses Claude Code's own installer).
+download_version() { # download_version <version>
+  local version="$1" platform manifest zmanifest sum zsum zsize dir
+  case "$(uname -m)" in
+    x86_64|amd64) platform=linux-x64 ;;
+    arm64|aarch64) platform=linux-arm64 ;;
+    *) return 2 ;;
+  esac
+  manifest="$(curl -fsSL --retry 3 --connect-timeout 30 --max-time 120 "$RELEASES_URL/$version/manifest.json")" || return 1
+  zmanifest="$(curl -fsSL --retry 3 --connect-timeout 30 --max-time 120 "$RELEASES_URL/$version/manifest.zst.json")" || return 1
+  sum="$(printf '%s' "$manifest" | jq -r --arg p "$platform" '.platforms[$p].checksum // empty')" || return 2
+  zsum="$(printf '%s' "$zmanifest" | jq -r --arg p "$platform" '.platforms[$p].checksum // empty')" || return 2
+  zsize="$(printf '%s' "$zmanifest" | jq -r --arg p "$platform" '.platforms[$p].size // empty')" || return 2
+  [[ "$sum" =~ ^[a-f0-9]{64}$ && "$zsum" =~ ^[a-f0-9]{64}$ && "$zsize" =~ ^[1-9][0-9]*$ ]] || return 2
+
+  dir="$PARTIAL"
+  mkdir -p "$dir" "$VERSIONS"
+  find "$dir" -type f ! -name "claude-$version-*" ! -name version -delete
+  printf '%s\n' "$version" > "$dir/version"
+  echo "claude-code-ensure: downloading Claude Code $version ($((zsize / 1048576)) MB)"
+  fetch_resumable "$RELEASES_URL/$version/$platform/claude.zst" \
+    "$dir/claude-$version-$platform.zst" "$zsize" "$zsum" || return 1
+  zstd -d -q -f -o "$dir/claude-$version-$platform" "$dir/claude-$version-$platform.zst" || return 1
+  if ! checksum_ok "$dir/claude-$version-$platform" "$sum"; then
+    rm -rf "$dir"
+    echo "claude-code-ensure: the unpacked CLI does not match its checksum" >&2
+    return 1
+  fi
+  chmod 0755 "$dir/claude-$version-$platform"
+  mv "$dir/claude-$version-$platform" "$VERSIONS/$version"
+  rm -rf "$dir"
+  # Records the native install in the user's Claude config; the version is
+  # already in place, so this downloads nothing. Not fatal.
+  "$VERSIONS/$version" install "$version" >/dev/null 2>&1 \
+    || echo "claude-code-ensure: 'claude install $version' did not finish; the CLI is on the volume all the same"
+}
+
+# The version a first start installs: the one a partial download is of, so a new
+# release does not throw away what arrived, else the latest.
+latest_version() {
+  local v=""
+  if compgen -G "$PARTIAL/claude-*.zst" >/dev/null; then v="$(cat "$PARTIAL/version" 2>/dev/null || true)"; fi
+  [ -n "$v" ] || v="$(curl -fsSL --retry 3 --connect-timeout 30 --max-time 120 "$RELEASES_URL/latest")" || return 1
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
+  printf '%s' "$v"
+}
+
+# install <version|latest>: our resumable download, or the installer when it is
+# overridden (SDD_CLAUDE_INSTALLER_URL) or the release's layout has changed.
+install_version() {
+  local want="$1" version status=0
+  if [ -z "${SDD_CLAUDE_INSTALLER_URL:-}" ]; then
+    if [ "$want" = latest ]; then version="$(latest_version)" || return 1; else version="$want"; fi
+    download_version "$version" || status=$?
+    [ "$status" -eq 2 ] || return "$status"
+    echo "claude-code-ensure: the release manifests are not as expected; using Claude Code's installer"
+  fi
+  if [ "$want" = latest ]; then
+    curl -fsSL "$INSTALLER_URL" | bash
+  else
+    curl -fsSL "$INSTALLER_URL" | bash -s -- "$want"
+  fi
+}
 
 newest() {
   [ -d "$VERSIONS" ] || return 0
@@ -42,17 +162,22 @@ if [ -s "$VOLUME/.sdd-held" ]; then
     target="$held"
   else
     echo "claude-code-ensure: the held version $held is not on the volume; installing it"
-    if curl -fsSL "$INSTALLER_URL" | bash -s -- "$held"; then target="$held"; fi
+    if install_version "$held"; then target="$held"; fi
   fi
 fi
 [ -n "$target" ] || target="$(newest)"
 
 if [ -z "$target" ]; then
   echo "claude-code-ensure: the volume holds no Claude Code; installing the latest"
-  curl -fsSL "$INSTALLER_URL" | bash
+  # Until it is there, `claude` waits for it instead of being not found.
+  if [ ! -x "$LAUNCHER" ] && [ -x "$WAITER" ]; then ln -sfn "$WAITER" "$LAUNCHER"; fi
+  if ! install_version latest; then
+    echo "claude-code-ensure: Claude Code is not installed yet" >&2
+    exit 1
+  fi
   target="$(newest)"
   if [ -z "$target" ]; then
-    echo "claude-code-ensure: the installer ran, and still no version is on the volume" >&2
+    echo "claude-code-ensure: the install ran, and still no version is on the volume" >&2
     exit 1
   fi
 fi

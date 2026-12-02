@@ -4,8 +4,9 @@
 #
 #   1. Claude Code on its volume (claude-code-ensure): installed on the
 #      first start, re-linked on every later one, so a rebuild or a newer
-#      base never moves the CLI backwards. Synchronous: an agent session
-#      started right after `up` must find `claude`.
+#      base never moves the CLI backwards. The start waits for it, up to
+#      SDD_CLAUDE_INSTALL_TIMEOUT; past that the install carries on, and
+#      `claude` waits for it (claude-code-wait).
 #   2. A Chromium for the framework's mockups and design fidelity, on the
 #      /playwright-browsers volume (sdd-workbench-browsers). In the
 #      background: nothing waits on it at start, and it takes a minute.
@@ -23,11 +24,21 @@ else
 fi
 
 if [ -z "${SDD_WORKBENCH_SKIP_INIT:-}" ]; then
-  # Bounded: a first start downloads the CLI (about 70 MB), and a network that
-  # stalls must not hold the container's start forever.
-  if ! run_as_dev timeout "${SDD_CLAUDE_INSTALL_TIMEOUT:-900}" \
-       /usr/local/bin/claude-code-ensure >"$LOG_DIR/claude-code.log" 2>&1; then
-    echo "sdd-workbench: Claude Code is not ready (see $LOG_DIR/claude-code.log); the next start tries again" >&2
+  # The wait is bounded, the install is not: a first start downloads about
+  # 135 MB, and a slow link must neither hold the container's start forever nor
+  # have the download cut off.
+  rm -f "$LOG_DIR/claude-code.failed"
+  ( run_as_dev /usr/local/bin/claude-code-ensure >"$LOG_DIR/claude-code.log" 2>&1 \
+      || touch "$LOG_DIR/claude-code.failed" ) &
+  installer=$!
+  deadline=$((SECONDS + ${SDD_CLAUDE_INSTALL_TIMEOUT:-900}))
+  while kill -0 "$installer" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.2
+  done
+  if kill -0 "$installer" 2>/dev/null; then
+    echo "sdd-workbench: Claude Code is still installing (see $LOG_DIR/claude-code.log); the container starts, and 'claude' waits for it" >&2
+  elif [ -e "$LOG_DIR/claude-code.failed" ]; then
+    echo "sdd-workbench: Claude Code is not ready (see $LOG_DIR/claude-code.log); 'claude' or the next start resumes it" >&2
   fi
   if [ -z "${SDD_WORKBENCH_SKIP_BROWSERS:-}" ]; then
     (run_as_dev /usr/local/bin/sdd-workbench-browsers >"$LOG_DIR/browsers.log" 2>&1 &)

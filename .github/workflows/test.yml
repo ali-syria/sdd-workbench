@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: T5
         run: test/run.sh --platform ${{ matrix.platform }}
+      - name: Claude Code's first install (resume, wait, checksums)
+        run: test/claude-code/offline.sh sdd-workbench-test/base
 
   # T5 above installs every add-on's install.sh on the base and checks its
   # tools on both architectures. What only the feature's packaging says (its

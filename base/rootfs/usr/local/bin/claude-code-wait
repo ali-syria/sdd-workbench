@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# `claude` on a container whose /claude-code volume holds no CLI yet: a shell
+# opened right after `up` gets this instead of "command not found". It runs
+# claude-code-ensure, which waits for an install already under way (or starts
+# or resumes one), then runs the CLI with the same arguments.
+set -euo pipefail
+LAUNCHER="$HOME/.local/bin/claude"
+echo "Claude Code is being installed on this container's first start. Waiting (Ctrl-C to stop; the download is kept)..." >&2
+if ! /usr/local/bin/claude-code-ensure >&2; then
+  echo "claude: not installed yet. Run 'claude' again to resume the download." >&2
+  exit 1
+fi
+# Compared with this file's own path, never "$0": a shell that ran `claude`
+# came in through the launcher, which by now points at the version.
+if [ "$(readlink -f "$LAUNCHER")" = /usr/local/bin/claude-code-wait ]; then
+  echo "claude: the install finished, and $LAUNCHER still does not point at a version" >&2
+  exit 1
+fi
+exec "$LAUNCHER" "$@"

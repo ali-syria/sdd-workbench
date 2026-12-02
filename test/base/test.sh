@@ -26,6 +26,10 @@ check python-stdlib python3 -c 'import json, sqlite3, ssl, venv; print("stdlib o
 check gh            gh --version
 check git           git --version
 check zsh           zsh --version
+check fzf-keys      bash -c 'test -f /usr/share/doc/fzf/examples/key-bindings.zsh && test -f /usr/share/doc/fzf/examples/completion.zsh && echo "key bindings and completion"'
+check zsh-clean     bash -c 'out="$(zsh -ic true 2>&1)"; case "$out" in *"no such file"*) echo "$out"; exit 1;; *) echo "an interactive zsh starts without errors";; esac'
+check tini          tini --version
+check claude-waits  bash -c '[ "$(readlink "$HOME/.local/bin/claude")" = /usr/local/bin/claude-code-wait ] && [ -x /usr/local/bin/claude-code-wait ] && echo "claude waits for a first install"'
 check jq            jq --version
 check rg            rg --version
 check socat         socat -V
