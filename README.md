@@ -26,8 +26,9 @@ the add-ons it needs in its manifest (`.sdd-scaffold.json`):
 "dev_environment": { "workbench": ["php"], "requires": {"node": ">=22.22"} }
 ```
 
-and `python3 tools/sdd compose` writes `.devcontainer/devcontainer.json` and
-`.devcontainer/compose.yaml`: the base image as the `workspace` service (its
+and `python3 tools/sdd compose` writes `.devcontainer/devcontainer.json`,
+`.devcontainer/compose.yaml` and `.devcontainer/scripts/up.sh`, which starts it
+with no IDE (the dev-container CLI, else a pinned copy through `npx`): the base image as the `workspace` service (its
 volumes, the environment it passes through, the port range it publishes on
 your Mac's loopback), each add-on as a feature, and each codebase's dev
 services beside it. It checks every codebase's `requires` against what the
