@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The `php` add-on: PHP CLI (Sury), the Laravel scaffold's extensions,
-# Composer, PCOV, and Xdebug off unless asked for. Runs as root at build time.
+# Composer, PCOV, the excimer profiler (inert until used), and Xdebug off
+# unless asked for. Runs as root at build time.
 set -euo pipefail
 VERSION="${VERSION:-8.5}"
 XDEBUG="${XDEBUG:-off}"
@@ -20,6 +21,17 @@ apt-get install -y --no-install-recommends \
   "php${VERSION}-xsl" "php${VERSION}-soap" "php${VERSION}-bcmath" "php${VERSION}-redis" \
   "php${VERSION}-pcov" "php${VERSION}-xdebug" \
   unzip
+# excimer, the sampling profiler the Laravel scaffold's measurement kit
+# (S-31, the `measure` skill) records a CPU profile with. Loaded but inert: it
+# samples nothing until a run starts an ExcimerProfiler, so tests, PHPStan and
+# the served app pay nothing for it. Sury builds it for the PHP versions it
+# ships; if it has none for this one, the kit measures counts and timings
+# without a profile and says so.
+if apt-cache show "php${VERSION}-excimer" >/dev/null 2>&1; then
+  apt-get install -y --no-install-recommends "php${VERSION}-excimer"
+else
+  echo "php add-on: no php${VERSION}-excimer package; the measurement kit will run without CPU profiles" >&2
+fi
 rm -rf /var/lib/apt/lists/*
 
 # Xdebug off by default: it slows every test, and PCOV gives coverage.

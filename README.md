@@ -10,7 +10,7 @@ ask for.
 | Image | Holds | Used by |
 |---|---|---|
 | `ghcr.io/ali-syria/sdd-workbench/base:1` | Debian 12; a `dev` user with sudo; git, zsh, jq, ripgrep, fzf (with its key bindings), socat; tini as PID 1, so finished processes are reaped; Python 3 (stdlib only, the framework's gates); `gh`; Node.js 26 (the active LTS, one copy, no nvm); Chromium's runtime libraries, with the browser on the `/playwright-browsers` volume; Claude Code's installer, with the CLI on its own `/claude-code` volume; `host-open` (opens the Mac's browser from the container); the Plannotator wrapper | every project |
-| `ghcr.io/ali-syria/sdd-workbench/php:1` | PHP 8.5 CLI (Sury) with the Laravel scaffold's extensions, Composer, PCOV, Xdebug installed and off | `laravel` |
+| `ghcr.io/ali-syria/sdd-workbench/php:1` | PHP 8.5 CLI (Sury) with the Laravel scaffold's extensions, Composer, PCOV, the excimer profiler (loaded and inert: the Laravel scaffold's measurement kit starts it for a CPU profile), Xdebug installed and off | `laravel` |
 | `ghcr.io/ali-syria/sdd-workbench/electron-display:1` | Xvfb and the libraries Electron needs without a screen | `electron` |
 | `ghcr.io/ali-syria/sdd-workbench/phone-tools:1` | Java 17, adb, Maestro, and `adb-bridge`, which reaches your Mac's own adb server (the emulator and every plugged-in Android phone) | `react-native` |
 | `ghcr.io/ali-syria/sdd-workbench/browsers-extra:1` | Firefox's and WebKit's runtime libraries | a website tested in three browsers |
