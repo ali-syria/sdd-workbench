@@ -151,7 +151,7 @@ echo "== it says which policy it enforces"
 for r in "$GET" 'POST /open HTTP/1.1'; do
     full=$(send_full "$r" "$GOOD_HOST")
     first=$(printf '%s' "$full" | head -1)
-    printf '%s' "$full" | grep -q '^X-Host-Open-Policy: 3$' && { pass=$((pass + 1)); echo "  ok    X-Host-Open-Policy on: $first"; } ||
+    printf '%s' "$full" | grep -q '^X-Host-Open-Policy: 4$' && { pass=$((pass + 1)); echo "  ok    X-Host-Open-Policy on: $first"; } ||
         { fail=$((fail + 1)); echo "  FAIL  no X-Host-Open-Policy on: $first"; }
 done
 
@@ -167,7 +167,7 @@ full=$(mem_body "$GOOD_HOST")
 if [[ $(printf '%s' "$full" | head -1) == 'HTTP/1.1 200 OK' && $(printf '%s' "$full" | tail -1) == '4096 MB' ]]; then
     pass=$((pass + 1)); echo "  ok    16 GiB at 25% free answers 4096 MB"
 else fail=$((fail + 1)); echo "  FAIL  wanted 200 and 4096 MB, got:"; printf '%s\n' "$full"; fi
-printf '%s' "$full" | grep -q '^X-Host-Open-Policy: 3$' && { pass=$((pass + 1)); echo "  ok    X-Host-Open-Policy on the free memory"; } ||
+printf '%s' "$full" | grep -q '^X-Host-Open-Policy: 4$' && { pass=$((pass + 1)); echo "  ok    X-Host-Open-Policy on the free memory"; } ||
     { fail=$((fail + 1)); echo "  FAIL  no X-Host-Open-Policy on the free memory"; }
 again=$(mem_body "$GOOD_HOST" | head -1)
 [[ $again == 'HTTP/1.1 200 OK' ]] && { pass=$((pass + 1)); echo "  ok    asked again at once, it answers (no rate limit)"; } ||
@@ -187,6 +187,57 @@ printf '25\n' >"$WORK/level"
 opened_mem=$(wc -l <"$OPENED" | tr -d ' ')
 [[ $opened_mem == 0 ]] && { pass=$((pass + 1)); echo "  ok    open never ran for the free memory"; } ||
     { fail=$((fail + 1)); echo "  FAIL  open ran $opened_mem times for the free memory"; }
+
+echo "== the phone"
+KEEPER_CALLS="$WORK/keeper-calls"
+cat >"$WORK/phone-keeper.sh" <<END_KEEPER
+#!/bin/bash
+printf '%s|' "\$@" >>"$KEEPER_CALLS"; echo >>"$KEEPER_CALLS"
+case \$1 in
+    apk-path) echo "$WORK/app.apk" ;;
+    scene) echo "ok \$(wc -c <"\$2" | tr -d ' ')" ;;
+    *) echo "starting owner=keeper" ;;
+esac
+END_KEEPER
+P='X-Project: shop'
+phone_body() { # phone_body <request line> <header>...: the whole answer
+    { printf '%s\r\n' "$@"; printf '\r\n'; } |
+        HOME="$WORK/home" HOST_OPEN_PORT=$PORT zsh -f "$WORK/host-opener.sh" | tr -d '\r'
+}
+called() { # called <label> <wanted call> <request line> <header>...
+    local label=$1 want=$2 body
+    shift 2
+    : >"$KEEPER_CALLS"
+    body=$(phone_body "$@" | tail -1)
+    if [[ $(cat "$KEEPER_CALLS") == "$want" && $body == 'starting owner=keeper' ]]; then
+        pass=$((pass + 1)); echo "  ok    $label"
+    else fail=$((fail + 1)); echo "  FAIL  $label: called '$(cat "$KEEPER_CALLS")', answered '$body'"; fi
+}
+called "GET /phone" 'status|shop|' 'GET /phone HTTP/1.1' "$GOOD_HOST" "$P"
+called "POST /phone/start" 'start|shop|' 'POST /phone/start HTTP/1.1' "$GOOD_HOST" "$P"
+called "POST /phone/stop" 'stop|shop|' 'POST /phone/stop HTTP/1.1' "$GOOD_HOST" "$P"
+called "POST /phone/build" 'build|shop|abc|src/mobile|' 'POST /phone/build HTTP/1.1' "$GOOD_HOST" "$P" 'X-Commit: abc' 'X-Directory: src/mobile'
+called "GET /phone/build" 'build-status|shop|' 'GET /phone/build HTTP/1.1' "$GOOD_HOST" "$P"
+called "a header stays one argument" 'build|shop|a b; id|$(id)|' 'POST /phone/build HTTP/1.1' "$GOOD_HOST" "$P" 'X-Commit: a b; id' 'X-Directory: $(id)'
+: >"$KEEPER_CALLS"
+expect "a start is a POST" '400' 'GET /phone/start HTTP/1.1' "$GOOD_HOST" "$P"
+expect "no project" '400' 'GET /phone HTTP/1.1' "$GOOD_HOST"
+expect "a project that is a path" '400' 'GET /phone HTTP/1.1' "$GOOD_HOST" 'X-Project: ../shop'
+expect "a browser" '400' 'POST /phone/start HTTP/1.1' "$GOOD_HOST" "$P" 'Origin: http://attacker.example'
+expect "a rebound Host" '400' 'POST /phone/start HTTP/1.1' "Host: attacker.example:$PORT" "$P"
+expect "a picture with no length" '413' 'PUT /phone/scene HTTP/1.1' "$GOOD_HOST" "$P"
+expect "a picture that is too large" '413' 'PUT /phone/scene HTTP/1.1' "$GOOD_HOST" "$P" 'Content-Length: 8388609'
+expect "no app built yet" '404' 'GET /phone/build/apk HTTP/1.1' "$GOOD_HOST" "$P"
+[[ $(cat "$KEEPER_CALLS") == 'apk-path|shop|' ]] && { pass=$((pass + 1)); echo "  ok    a refused request asked the keeper nothing"; } ||
+    { fail=$((fail + 1)); echo "  FAIL  refused, yet asked: $(cat "$KEEPER_CALLS")"; }
+body=$({ printf '%s\r\n' 'PUT /phone/scene HTTP/1.1' "$GOOD_HOST" "$P" 'Content-Length: 5' ''; printf '\x89PNG\nMORE'; } |
+    HOME="$WORK/home" HOST_OPEN_PORT=$PORT zsh -f "$WORK/host-opener.sh" | tail -1)
+[[ $body == 'ok 5' ]] && { pass=$((pass + 1)); echo "  ok    a picture is read to its length"; } ||
+    { fail=$((fail + 1)); echo "  FAIL  the picture: $body"; }
+head -c 3000000 /dev/urandom >"$WORK/app.apk"
+{ printf '%s\r\n' 'GET /phone/build/apk HTTP/1.1' "$GOOD_HOST" "$P" ''; } |
+    HOME="$WORK/home" HOST_OPEN_PORT=$PORT zsh -f "$WORK/host-opener.sh" | tail -c 3000000 | cmp -s - "$WORK/app.apk" &&
+    { pass=$((pass + 1)); echo "  ok    the app arrives whole"; } || { fail=$((fail + 1)); echo "  FAIL  the app did not arrive whole"; }
 
 echo "== at most one page per interval"
 rm -f "$WORK/home/Library/Logs/host-open.last"

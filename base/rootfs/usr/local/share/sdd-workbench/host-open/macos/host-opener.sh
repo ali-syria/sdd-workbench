@@ -5,7 +5,7 @@
 #
 # It reads one HTTP request, `GET /open` carrying the URL in an `X-Open-Url` header, and opens that
 # URL in the default browser with `open`. Answers 204 when opened, 400 for anything it refuses, 429
-# when asked again too soon, 500 when `open` failed. Every answer carries `X-Host-Open-Policy: 3`,
+# when asked again too soon, 500 when `open` failed. Every answer carries `X-Host-Open-Policy: 4`,
 # so the container side can tell this agent from an older one that enforces less.
 #
 # It also answers `GET /free-memory` with the Mac's free memory, `<MB> MB` on one line, for the SDD
@@ -13,6 +13,15 @@
 # Docker's VM, and the emulator it drives runs on the Mac. The number is `hw.memsize` times the
 # kernel's own free percentage, `kern.memorystatus_level`. It is held to the same request checks as
 # `/open` below, it is not rate limited (it opens nothing), and a successful read is not logged.
+#
+# And it is how a dev container gets a phone (phone-keeper.sh, beside this file, does the work):
+#   POST /phone/start | /phone/stop, GET /phone     the Mac's one Android emulator
+#   PUT  /phone/scene                               the picture its camera looks at: a PNG, 8 MB at most
+#   POST /phone/build, GET /phone/build             one app build on this Mac, in a sandbox
+#   GET  /phone/build/apk                           the app it built
+# Each names its project in an `X-Project` header, one of those install.sh listed on this Mac; a
+# build adds `X-Commit` (40 hex digits) and `X-Directory` (a folder of that commit). The answer is one
+# line of text. Nothing here takes a command, a flag or a path on this Mac.
 #
 # What it will open — the policy lives HERE, on the trusted side, because the caller is a dev
 # container (or anything else that can reach 127.0.0.1:$port) and so is the less trusted party:
@@ -29,7 +38,7 @@
 #     it. (The custom header alone is not enough: after rebinding the request is same-origin and
 #     needs no preflight.)
 # At most one page per HOST_OPEN_MIN_INTERVAL seconds (default 2), a 10 s deadline for the whole
-# exchange, and a log that keeps no query, fragment or control character.
+# exchange (but not for the app's download), and a log that keeps no query, fragment or control character.
 #
 # Installed by install.sh, which COPIES this file out of the repository: the repository is mounted
 # read-write into the devcontainer, so launchd must never run it in place. After changing this
@@ -57,14 +66,14 @@ trap 'exit 0' PIPE TERM HUP INT
 trap 'kill $watchdog 2>/dev/null' EXIT
 
 respond() {
-    printf 'HTTP/1.1 %s\r\nX-Host-Open-Policy: 3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
+    printf 'HTTP/1.1 %s\r\nX-Host-Open-Policy: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
     exit 0
 }
 
 # A 200 with one line of plain text.
 respond_text() {
     local body="$1"$'\n'
-    printf 'HTTP/1.1 200 OK\r\nX-Host-Open-Policy: 3\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body"
+    printf 'HTTP/1.1 200 OK\r\nX-Host-Open-Policy: 4\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body"
     exit 0
 }
 
@@ -91,6 +100,10 @@ url=''
 host=''
 browser=''
 odd=''
+project=''
+commit=''
+directory=''
+length=''
 seen_url=0
 seen_host=0
 count=0
@@ -109,6 +122,10 @@ while IFS= read -r -t 5 line; do
     case $name in
         x-open-url) ((seen_url++)); url=$value ;;
         host) ((seen_host++)); host=$value ;;
+        x-project) project=$value ;;
+        x-commit) commit=$value ;;
+        x-directory) directory=$value ;;
+        content-length) length=$value ;;
         origin | referer | sec-fetch-*) browser=1 ;;
     esac
 done
@@ -116,6 +133,13 @@ done
 case $request in
     'GET /open '*) route=open ;;
     'GET /free-memory '*) route=memory ;;
+    'GET /phone '*) route=phone; ask=(status) ;;
+    'POST /phone/start '*) route=phone; ask=(start) ;;
+    'POST /phone/stop '*) route=phone; ask=(stop) ;;
+    'PUT /phone/scene '*) route=scene ;;
+    'POST /phone/build '*) route=phone; ask=(build) ;;
+    'GET /phone/build '*) route=phone; ask=(build-status) ;;
+    'GET /phone/build/apk '*) route=apk ;;
     *) note "refused request: ${request[1,120]}"; respond '400 Bad Request' ;;
 esac
 
@@ -132,6 +156,42 @@ if [[ $route == memory ]]; then
     fi
     note "free-memory: sysctl gave '${total[1,40]}' and '${level[1,40]}'"
     respond '500 Internal Server Error'
+fi
+
+if [[ $route != open ]]; then
+    keeper=${0:A:h}/phone-keeper.sh
+    [[ -f $keeper ]] || respond '501 Not Implemented'
+    [[ $project =~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' ]] || { note "refused phone request: project '${project[1,80]}'"; respond '400 Bad Request'; }
+    # The plist caps this agent's CPU time and memory. adb starts its own server when none runs, and
+    # that server outlives this request: under the cap it would be killed ten CPU seconds later.
+    ulimit -S -t unlimited 2>/dev/null
+    ulimit -S -d unlimited 2>/dev/null
+    case $route in
+        phone)
+            [[ $ask[1] == build ]] && extra=("$commit" "$directory") || extra=()
+            answer=$(/bin/bash "$keeper" $ask[1] "$project" "${extra[@]}" </dev/null 2>/dev/null | head -1)
+            [[ $request == POST* ]] && note "phone: $ask[1] $project: ${answer[1,160]}"
+            respond_text "${answer:-error why=the helper gave no answer}"
+            ;;
+        scene)
+            [[ $length == <1-8388608> ]] || respond '413 Content Too Large'
+            picture=$(mktemp "${TMPDIR:-/tmp}/host-open-scene.XXXXXX") || respond '500 Internal Server Error'
+            /usr/bin/head -c "$length" >"$picture"
+            answer=$(/bin/bash "$keeper" scene "$picture" </dev/null 2>/dev/null | head -1)
+            rm -f "$picture"
+            note "phone: scene from $project: ${answer[1,80]}"
+            respond_text "${answer:-error why=the helper gave no answer}"
+            ;;
+        apk)
+            app=$(/bin/bash "$keeper" apk-path "$project" </dev/null 2>/dev/null | head -1)
+            [[ $app == /* && -f $app && ! -L $app ]] || respond '404 Not Found'
+            kill $watchdog 2>/dev/null
+            note "phone: $project downloads its app"
+            printf 'HTTP/1.1 200 OK\r\nX-Host-Open-Policy: 4\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' "$(stat -f %z "$app")"
+            /bin/cat "$app"
+            exit 0
+            ;;
+    esac
 fi
 
 allowed='^https?://(localhost|127\.0\.0\.1):([0-9]{1,5})(/[^[:space:][:cntrl:]]*)?$'

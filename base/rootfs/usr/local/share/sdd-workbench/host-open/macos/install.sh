@@ -8,6 +8,8 @@
 #   bash .devcontainer/host-open/macos/install.sh              # install or update
 #   bash .devcontainer/host-open/macos/install.sh --uninstall  # remove
 #   bash .devcontainer/host-open/macos/install.sh --yes        # install without the confirmation
+#   bash …/install.sh --project ~/Projects/Shop                # …and let that project use this Mac's
+#                                                              # Android emulator and app builds
 #
 # One agent serves every project's dev container (the script is the same in all of them), so a Mac
 # needs this once, not once per project. HOST_OPEN_LABEL and HOST_OPEN_PORT name a second one;
@@ -21,9 +23,78 @@
 # vouch for is this script itself, or anything else in the tree: read `git diff -- .devcontainer/`
 # first (README.md, "Trust").
 #
+# --project (once per project; what is listed stays listed, --forget <name> takes one off) names a
+# checkout whose dev container may start this Mac's Android emulator and have its app built here
+# (phone-keeper.sh). The build runs that project's own npm and Gradle code on this Mac, in a sandbox.
+#
 # The agent runs a copy of host-opener.sh from ~/Library/Application Support/host-open/<label>/,
 # which the container cannot reach. Run this again after host-opener.sh changes. Everything it
 # installs is under <label>, so removing one agent never touches another's files.
+
+# What this Mac has to run an emulator and build an Android app with, looked for once, here, where a
+# person can see the answer. The SDK is Android Studio's or Homebrew's.
+phone_conf() {
+    local sdk='' java='' node='' avd='' d
+    for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk" /opt/homebrew/share/android-commandlinetools /usr/local/share/android-commandlinetools; do
+        [[ -n $d && -x $d/platform-tools/adb && -x $d/emulator/emulator ]] && { sdk=$d; break; }
+    done
+    for d in "${JAVA_HOME:-}" /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home /usr/local/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; do
+        [[ -n $d && -x $d/bin/java ]] && { java=$d; break; }
+    done
+    for d in "$(dirname "$(command -v node 2>/dev/null || echo /none/node)")" $(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -Vr) /opt/homebrew/bin /usr/local/bin; do
+        [[ -x $d/node ]] && "$d/node" -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=22)?0:1)' 2>/dev/null && { node=$d; break; }
+    done
+    if [[ -n $sdk ]]; then
+        local avds
+        avds=$("$sdk/emulator/emulator" -list-avds 2>/dev/null | grep -E '^[A-Za-z0-9._-]+$' || true)
+        avd=$(printf '%s\n' "$avds" | grep -x sdd || printf '%s\n' "$avds" | head -1)
+    fi
+    printf 'LABEL=%s\nSDK=%s\nJAVA=%s\nNODE_BIN=%s\nAVD=%s\n' "$1" "$sdk" "$java" "$node" "$avd"
+}
+
+phone_plist() { # phone_plist <label> <script> <command> <log>: a job that runs only when asked
+    local e
+    e() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$(e "$1")</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>$(e "$2")</string>
+        <string>$3</string>
+    </array>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>$([[ $3 == run-build ]] && echo Background || echo Interactive)</string>
+    <key>StandardErrorPath</key>
+    <string>$(e "$4")</string>
+    <key>StandardOutPath</key>
+    <string>$(e "$4")</string>
+</dict>
+</plist>
+EOF
+}
+
+phone_summary() {
+    local names missing='' key
+    names=$(cut -f1 "$1/projects" | paste -sd ' ' -)
+    [[ -n $names ]] || { echo "host-open: no project uses this Mac's emulator (--project <path> lists one)."; return 0; }
+    for key in SDK AVD JAVA NODE_BIN; do
+        [[ -n $(sed -n "s/^$key=//p" "$1/phone.conf") ]] || missing="$missing $key"
+    done
+    if [[ -n $missing ]]; then
+        echo "host-open: projects with a phone: $names. NOT READY, not found on this Mac:$missing"
+        echo "  (SDK and AVD: the Android emulator and one virtual phone; JAVA: a Java 17; NODE_BIN: Node 22.22 or newer)"
+    else
+        echo "host-open: projects with a phone: $names (virtual phone $(sed -n 's/^AVD=//p' "$1/phone.conf"))."
+    fi
+}
 
 main() {
     set -euo pipefail
@@ -37,12 +108,20 @@ main() {
     # (cleanup) reads them after main has returned, when locals are gone.
     mode=install
     local assume_yes=0 arg
-    for arg in "$@"; do
+    local -a add_projects=() forget=()
+    while (($#)); do
+        arg=$1
+        shift
         case $arg in
+            --project | --forget)
+                [[ $# -gt 0 ]] || { echo "install.sh: $arg needs a value." >&2; exit 2; }
+                if [[ $arg == --project ]]; then add_projects+=("$1"); else forget+=("$1"); fi
+                shift
+                ;;
             --uninstall) mode=uninstall ;;
             --yes | -y) assume_yes=1 ;;
             *)
-                echo "install.sh: unknown argument '$arg' (use --uninstall or --yes)." >&2
+                echo "install.sh: unknown argument '$arg' (use --project <path>, --forget <name>, --yes or --uninstall)." >&2
                 exit 2
                 ;;
         esac
@@ -87,9 +166,34 @@ main() {
     }
     trap cleanup EXIT
 
+    # The names are checked before anything is stopped.
+    local path name listed=''
+    [[ -f $dest_dir/projects ]] && listed=$(cat "$dest_dir/projects")
+    for name in ${forget[@]+"${forget[@]}"}; do
+        listed=$(printf '%s\n' "$listed" | awk -F '\t' -v n="$name" '$1 != n')
+    done
+    for path in ${add_projects[@]+"${add_projects[@]}"}; do
+        path=$(cd "$path" 2>/dev/null && pwd -P) && [[ -d $path/.git && $path != *$'\t'* && $path != *$'\n'* && $path != *'"'* ]] || {
+            echo "install.sh: --project needs the folder of a git checkout." >&2
+            exit 1
+        }
+        name=$(basename "$path")
+        [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+            echo "install.sh: the project folder's name may hold only letters, digits, '.', '_' and '-', got '$name'." >&2
+            exit 1
+        }
+        listed=$(printf '%s\n' "$listed" | awk -F '\t' -v n="$name" '$1 != n'; printf '%s\t%s\n' "$name" "$path")
+    done
+    listed=$(printf '%s\n' "$listed" | sed '/^$/d')
+
     launchctl bootout "$domain/$label" 2>/dev/null || true
 
     if [[ $mode == uninstall ]]; then
+        local job
+        for job in phone build; do
+            launchctl bootout "$domain/$label.$job" 2>/dev/null || true
+            rm -f "$HOME/Library/LaunchAgents/$label.$job.plist"
+        done
         rm -f "$plist"
         rm -rf "$dest_dir"
         echo "host-open: removed the $label agent."
@@ -118,24 +222,33 @@ main() {
     # Look at ONE copy, and install that copy. Reading the repository file again after the prompt
     # would let a process in the container swap it in between.
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/host-open-install.XXXXXX")
-    install -m 0600 "$src_dir/host-opener.sh" "$tmp/host-opener.sh"
-    local new_sha
-    new_sha=$(shasum -a 256 "$tmp/host-opener.sh" | cut -d' ' -f1)
-
-    local needs_confirm=1
-    if [[ -f $dest_dir/host-opener.sh ]]; then
-        if cmp -s "$tmp/host-opener.sh" "$dest_dir/host-opener.sh"; then
-            needs_confirm=0
-        else
-            echo "host-open: host-opener.sh differs from the installed copy (control characters shown as ^X):"
-            diff -u "$dest_dir/host-opener.sh" "$tmp/host-opener.sh" | cat -v | sed 's/^/    /' || true
+    local file needs_confirm=0
+    for file in host-opener.sh phone-keeper.sh; do
+        install -m 0600 "$src_dir/$file" "$tmp/$file"
+        if [[ ! -f $dest_dir/$file ]]; then
+            needs_confirm=1
+        elif ! cmp -s "$tmp/$file" "$dest_dir/$file"; then
+            needs_confirm=1
+            echo "host-open: $file differs from the installed copy (control characters shown as ^X):"
+            diff -u "$dest_dir/$file" "$tmp/$file" | cat -v | sed 's/^/    /' || true
         fi
+    done
+    # A project that may build here is a decision of its own, so a new list is asked about too.
+    local old_list=''
+    [[ -f $dest_dir/projects ]] && old_list=$(cat "$dest_dir/projects")
+    if [[ $listed != "$old_list" ]]; then
+        needs_confirm=1
+        echo "host-open: these projects may start this Mac's Android emulator, and have their app built here"
+        echo "  (their own npm and Gradle code runs on this Mac, in a sandbox that keeps it out of your home folder):"
+        printf '%s\n' "${listed:-(none)}" | cat -v | sed 's/^/    /'
     fi
 
     if ((needs_confirm)); then
-        echo "host-open: launchd will run this file as you, on every connection to 127.0.0.1:$port:"
-        echo "    $src_dir/host-opener.sh"
-        echo "    sha256 $new_sha"
+        echo "host-open: launchd will run these files as you, on a connection to 127.0.0.1:$port:"
+        for file in host-opener.sh phone-keeper.sh; do
+            echo "    $src_dir/$file"
+            echo "    sha256 $(shasum -a 256 "$tmp/$file" | cut -d' ' -f1)"
+        done
         # A reference from outside the files the container can rewrite: what git says about them.
         if git -C "$src_dir" rev-parse --git-dir >/dev/null 2>&1; then
             local dirty
@@ -148,7 +261,7 @@ main() {
                 git -C "$src_dir" log -1 --format='      %h %s (%an, %ad)' --date=short -- . 2>/dev/null || true
             fi
         fi
-        echo "  It came from a tree the dev container can write to. Have you read it?"
+        echo "  They came from a tree a dev container may be able to write to. Have you read them?"
         if ((!assume_yes)); then
             [[ -t 0 ]] || {
                 echo "install.sh: not a terminal, so there is nobody to ask; review the file and pass --yes." >&2
@@ -166,6 +279,17 @@ main() {
     mkdir -p "$dest_dir" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
     replaced=1
     install -m 0755 "$tmp/host-opener.sh" "$dest_dir/host-opener.sh"
+    install -m 0755 "$tmp/phone-keeper.sh" "$dest_dir/phone-keeper.sh"
+    printf '%s' "${listed:+$listed$'\n'}" >"$dest_dir/projects"
+    phone_conf "$label" >"$dest_dir/phone.conf"
+    local job
+    for job in phone build; do
+        launchctl bootout "$domain/$label.$job" 2>/dev/null || true
+        phone_plist "$label.$job" "$dest_dir/phone-keeper.sh" "run-$([[ $job == phone ]] && echo emulator || echo build)" "$log" \
+            >"$HOME/Library/LaunchAgents/$label.$job.plist"
+        plutil -lint -s "$HOME/Library/LaunchAgents/$label.$job.plist"
+        launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/$label.$job.plist"
+    done
 
     cat >"$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -228,6 +352,7 @@ EOF
     status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$port/open" || true)
     if [[ $status == 400 ]]; then
         echo "host-open: agent $label is listening on 127.0.0.1:$port, opening localhost ports $ports (log: $log)."
+        phone_summary "$dest_dir"
     else
         echo "host-open: agent loaded, but the self-test got HTTP '$status' instead of 400." >&2
         echo "  Check: launchctl print $domain/$label" >&2
