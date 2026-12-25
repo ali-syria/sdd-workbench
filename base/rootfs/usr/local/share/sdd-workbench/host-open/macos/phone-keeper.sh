@@ -344,6 +344,25 @@ build_status() {
     say "$line"
 }
 
+private_java() { # a copy of the Mac's Java whose programs keep their files in the build's own folder
+    # On a Mac, Java finds its temporary and home folders by itself, never from TMPDIR or HOME, and
+    # the sandbox keeps the build out of the real ones. The variables that would tell it
+    # (JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS) print a line on stderr, which the Android build takes
+    # for a failure. So `java` itself says so, silently, however deep in the build it is started.
+    local copy="$STATE/java" from
+    from="$JAVA $(stat -f %m "$JAVA/bin/java")"
+    if [ "$(cat "$copy.from" 2>/dev/null)" != "$from" ] || [ ! -x "$copy/bin/java.real" ]; then
+        rm -rf "$copy" "$copy.from"
+        cp -cRL "$JAVA" "$copy" 2>/dev/null || { rm -rf "$copy"; cp -RL "$JAVA" "$copy"; } || return 1
+        mv "$copy/bin/java" "$copy/bin/java.real" || return 1
+        printf '%s\n' '#!/bin/bash' \
+            'exec "${0%/*}/java.real" -Djava.io.tmpdir="$TMPDIR" -Duser.home="$HOME" "$@"' >"$copy/bin/java"
+        chmod 755 "$copy/bin/java"
+        printf '%s' "$from" >"$copy.from"
+    fi
+    printf '%s' "$copy"
+}
+
 failure_of() { # failure_of <log>: Gradle's own reason, else the last thing said
     local said
     said=$(grep -A 3 '^\* What went wrong:' "$1" | sed -n '2,3p' | tr '\n' ' ')
@@ -352,7 +371,7 @@ failure_of() { # failure_of <log>: Gradle's own reason, else the last thing said
 }
 
 run_build() { # the launchd job: the request file names what to build
-    local project commit dir root work state log code
+    local project commit dir root work state log code java
     project=$(sed -n 1p "$STATE/build-request")
     commit=$(sed -n 2p "$STATE/build-request")
     dir=$(sed -n 3p "$STATE/build-request")
@@ -364,17 +383,20 @@ run_build() { # the launchd job: the request file names what to build
     case $work in "$STATE"/work-?*) rm -rf "$work/checkout" ;; *) exit 1 ;; esac
     mkdir -p "$work/home" "$work/tmp" "$work/gradle" "$work/npm" "$work/android"
     write_sandbox "$work/build.sb" "$work" "$root"
-    # Java takes its temporary folder from this property alone on a Mac, never from TMPDIR, and Kotlin
-    # compiles inside Gradle: its own daemon keeps files in the real home folder. These win over the
-    # project's own gradle.properties.
-    printf '%s\n' "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Djava.io.tmpdir=$work/tmp" \
+    java=$(private_java) || {
+        printf 'failed commit=%s kind=machine why=the copy of Java could not be made\n' "$commit" >"$state"
+        return
+    }
+    # Kotlin compiles inside Gradle, not in a second daemon as large. These win over the project's
+    # own gradle.properties.
+    printf '%s\n' "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g" \
         'kotlin.compiler.execution.strategy=in-process' 'org.gradle.workers.max=4' >"$work/gradle/gradle.properties"
     # A script of ours, written here each time: the sandboxed build can write its folder.
     write_inner "$STATE/inner-build.sh"
     (
         cd "$work" || exit 97
         exec /usr/bin/env -i PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$work/home" \
-            TMPDIR="$work/tmp" GRADLE_OPTS="-Djava.io.tmpdir=$work/tmp" LANG=en_US.UTF-8 CI=1 JAVA_HOME="$JAVA" ANDROID_HOME="$SDK" \
+            TMPDIR="$work/tmp" LANG=en_US.UTF-8 CI=1 JAVA_HOME="$java" ANDROID_HOME="$SDK" \
             ANDROID_USER_HOME="$work/android" GRADLE_USER_HOME="$work/gradle" npm_config_cache="$work/npm" \
             EXPO_NO_TELEMETRY=1 APP_VARIANT=development GIT_CONFIG_GLOBAL=/dev/null \
             /usr/bin/nice -n 15 /usr/bin/sandbox-exec -f "$work/build.sb" \
@@ -418,7 +440,7 @@ write_sandbox() { # write_sandbox <file> <work> <project root>
   (literal "$STATE/inner-build.sh")
   (subpath "$3/.git")
   (subpath "$node_root")
-  (subpath "$JAVA")
+  (subpath "$STATE/java")
   (subpath "$SDK"))
 (deny file-read* (subpath "$home/Library/Keychains") (subpath "$home/.ssh"))
 ; Write only its own folder, and the build parts Gradle adds to the SDK.
