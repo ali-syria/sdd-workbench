@@ -35,6 +35,7 @@ cat >"$WORK/sdk/platform-tools/adb" <<END_ADB
 case "\$*" in
     devices) echo 'List of devices attached'; [ -f "$R/device" ] && printf 'emulator-5554\tdevice\n' ;;
     *getprop*) [ -f "$R/booted" ] && echo 1 ;;
+    *'emu virtualscene-image wall '*) echo "\${*##* wall }" >>"$R/pictures"; [ -f "$R/deaf" ] || echo OK ;;
     *'emu kill') echo 'emu kill' >>"$R/calls"; rm -f "$R/phone" "$R/device" "$R/booted" ;;
 esac
 exit 0
@@ -135,6 +136,16 @@ check "a PNG hangs on the wall" 'ok' "$(keeper scene "$WORK/p.png")"
 cmp -s "$WORK/p.png" "$D/phone/scene/scene.png"
 check "it is the one sent" 0 $?
 check "anything else is refused" 'refused *' "$(keeper scene "$WORK/t.png")"
+check "an emulator that is off is told nothing" no "$([ -f "$R/pictures" ] && echo yes || echo no)"
+touch "$R/device" "$R/booted"
+check "a running one is" ok "$(keeper scene "$WORK/p.png")"
+sleep 1
+keeper scene "$WORK/p.png" >/dev/null
+check "each time under a new name, which is all it notices" 2 "$(sort -u "$R/pictures" | grep -c "$D/phone/scene/live-.*png")"
+check "and only the last is kept" 1 "$(find "$D/phone/scene" -name 'live-*.png' | grep -c .)"
+touch "$R/deaf"
+check "a picture it did not take is said" 'error why=*picture*' "$(keeper scene "$WORK/p.png")"
+rm -f "$R/device" "$R/booted" "$R/deaf"
 keeper run-emulator
 check "the poster layout is ours" 'poster wall' "$(head -1 "$WORK/sdk/emulator/resources/Toren1BD.posters")"
 check "the original is kept" 'original' "$(cat "$WORK/sdk/emulator/resources/Toren1BD.posters.before-sdd")"

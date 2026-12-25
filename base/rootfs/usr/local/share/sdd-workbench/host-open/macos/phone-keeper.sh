@@ -195,12 +195,17 @@ start_job() { # start_job <project>: the emulator's job, held for the project
     }
 }
 
-stop_emulator() { # only the emulator this keeper started
-    local serial i
-    job_running "$LABEL.phone" || return 0
+ask_to_stop() {
+    local serial
     serial=$(emulator_serial)
     touch "$STATE/stopping"
     [ -n "$serial" ] && adb_quick -s "$serial" emu kill >/dev/null 2>&1
+}
+
+stop_emulator() { # only the emulator this keeper started, and now: it never finished booting
+    local i
+    job_running "$LABEL.phone" || return 0
+    ask_to_stop
     for i in 1 2 3 4 5 6; do
         job_running "$LABEL.phone" || return 0
         sleep 0.5
@@ -218,7 +223,7 @@ stop() {
     fi
     rm -f "$STATE/lease" "$STATE/lease-at"
     if job_running "$LABEL.phone"; then
-        stop_emulator
+        ask_to_stop # with no lease left, the job itself ends an emulator that does not
         say "stopped"
     else
         say "left why=this helper did not start the emulator"
@@ -234,7 +239,7 @@ status() {
 }
 
 run_emulator() { # the launchd job
-    local lacks scene code started child
+    local lacks scene code started child serial asked=0
     lacks=$(ready_to_run)
     [ -z "$lacks" ] || { echo "phone-keeper: $lacks"; exit 1; }
     emulator_listed && { echo "phone-keeper: an emulator is already running"; exit 0; }
@@ -253,7 +258,14 @@ run_emulator() { # the launchd job
         sleep "${PHONE_POLL_SECONDS:-10}"
         [ -n "$(lease_holder)" ] && continue
         touch "$STATE/stopping"
-        kill -TERM "$child" 2>/dev/null
+        # Asked first, as a phone is switched off: a signal can cost the virtual phone its disk.
+        if [ $asked -eq 0 ]; then
+            serial=$(emulator_serial)
+            [ -n "$serial" ] && adb_quick -s "$serial" emu kill >/dev/null 2>&1
+        elif [ $asked -ge 3 ]; then
+            kill -TERM "$child" 2>/dev/null
+        fi
+        asked=$((asked + 1))
     done
     wait "$child"
     code=$?
@@ -283,11 +295,23 @@ prepare_scene() {
 }
 
 scene() { # scene <file>: a PNG the agent received, already capped in size
-    local magic
+    local magic serial live
     magic=$(head -c 8 "$1" 2>/dev/null | xxd -p)
     [ "$magic" = 89504e470d0a1a0a ] || { say "refused why=not a PNG"; return; }
     mkdir -p "$STATE/scene"
     cp "$1" "$STATE/scene/scene.next" && mv -f "$STATE/scene/scene.next" "$STATE/scene/scene.png"
+    # The emulator reads that file as it starts. A running one is told, with a name it has not seen:
+    # it does not read the same name twice.
+    serial=$(emulator_serial)
+    if [ -n "$serial" ]; then
+        rm -f "$STATE"/scene/live-*.png
+        live="$STATE/scene/live-$(now)-$$.png"
+        cp "$STATE/scene/scene.png" "$live"
+        adb_quick -s "$serial" emu virtualscene-image wall "$live" 2>/dev/null | grep -q '^OK' || {
+            say "error why=the running emulator did not take the picture"
+            return
+        }
+    fi
     say "ok"
 }
 
