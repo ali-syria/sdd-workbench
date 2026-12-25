@@ -10,6 +10,8 @@
 #   bash .devcontainer/host-open/macos/install.sh --yes        # install without the confirmation
 #   bash …/install.sh --project ~/Projects/Shop                # …and let that project use this Mac's
 #                                                              # Android emulator and app builds
+#   bash …/install.sh --add-project ~/Projects/Shop            # the same, but an installed helper that
+#                                                              # is not older than this one is kept
 #
 # One agent serves every project's dev container (the script is the same in all of them), so a Mac
 # needs this once, not once per project. HOST_OPEN_LABEL and HOST_OPEN_PORT name a second one;
@@ -26,6 +28,12 @@
 # --project (once per project; what is listed stays listed, --forget <name> takes one off) names a
 # checkout whose dev container may start this Mac's Android emulator and have its app built here
 # (phone-keeper.sh). The build runs that project's own npm and Gradle code on this Mac, in a sandbox.
+#
+# --add-project is what a project's scaffolder runs: it adds one line to the installed helper's list and
+# touches nothing else. With no helper that knows phones, or an older one, it installs like --project.
+#
+# An installed agent keeps its port and its range of ports unless HOST_OPEN_PORT or HOST_OPEN_PORTS says
+# otherwise.
 #
 # The agent runs a copy of host-opener.sh from ~/Library/Application Support/host-open/<label>/,
 # which the container cannot reach. Run this again after host-opener.sh changes. Everything it
@@ -81,6 +89,12 @@ phone_plist() { # phone_plist <label> <script> <command> <log>: a job that runs 
 EOF
 }
 
+keeper_version() { # keeper_version <phone-keeper.sh>: its number; 1 for one from before it had any
+    local v
+    v=$(sed -n 's/^KEEPER_VERSION=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -1)
+    printf '%s' "${v:-1}"
+}
+
 phone_summary() {
     local names missing='' key
     names=$(cut -f1 "$1/projects" | paste -sd ' ' -)
@@ -104,36 +118,41 @@ main() {
         exit 1
     }
 
-    # mode, domain, plist, was_loaded, replaced and tmp are global on purpose: the EXIT trap
+    # mode, domain, plist, was_loaded, stopped, replaced and tmp are global on purpose: the EXIT trap
     # (cleanup) reads them after main has returned, when locals are gone.
     mode=install
-    local assume_yes=0 arg
+    local assume_yes=0 add_only=0 arg
     local -a add_projects=() forget=()
     while (($#)); do
         arg=$1
         shift
         case $arg in
-            --project | --forget)
+            --project | --add-project | --forget)
                 [[ $# -gt 0 ]] || { echo "install.sh: $arg needs a value." >&2; exit 2; }
-                if [[ $arg == --project ]]; then add_projects+=("$1"); else forget+=("$1"); fi
+                if [[ $arg == --forget ]]; then forget+=("$1"); else add_projects+=("$1"); fi
+                [[ $arg == --add-project ]] && add_only=1
                 shift
                 ;;
             --uninstall) mode=uninstall ;;
             --yes | -y) assume_yes=1 ;;
             *)
-                echo "install.sh: unknown argument '$arg' (use --project <path>, --forget <name>, --yes or --uninstall)." >&2
+                echo "install.sh: unknown argument '$arg' (use --project <path>, --add-project <path>, --forget <name>, --yes or --uninstall)." >&2
                 exit 2
                 ;;
         esac
     done
 
     local label=${HOST_OPEN_LABEL:-local.host-open}
-    local port=${HOST_OPEN_PORT:-19876}
-    local ports=${HOST_OPEN_PORTS:-20000-29999}
     [[ $label =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $label != *..* ]] || {
         echo "install.sh: HOST_OPEN_LABEL must start with a letter or digit and hold only letters, digits, '.', '_' and '-', got '$label'." >&2
         exit 1
     }
+    plist="$HOME/Library/LaunchAgents/$label.plist"
+    installed() { plutil -extract "EnvironmentVariables.$1" raw -o - "$plist" 2>/dev/null || true; }
+    local port=${HOST_OPEN_PORT:-$(installed HOST_OPEN_PORT)}
+    local ports=${HOST_OPEN_PORTS:-$(installed HOST_OPEN_PORTS)}
+    port=${port:-19876}
+    ports=${ports:-20000-29999}
     [[ $port =~ ^[0-9]{1,5}$ ]] || {
         echo "install.sh: HOST_OPEN_PORT must be a number, got '$port'." >&2
         exit 1
@@ -147,7 +166,6 @@ main() {
     local src_dir
     src_dir=$(cd "$(dirname "$0")" && pwd)
     local dest_dir="$HOME/Library/Application Support/host-open/$label"
-    plist="$HOME/Library/LaunchAgents/$label.plist"
     local log="$HOME/Library/Logs/host-open.log"
 
     xml() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
@@ -155,12 +173,13 @@ main() {
     # If we stop the running agent to look at the port and then decline, or find the port held, put
     # it back: a refusal must not leave your working agent stopped until next login.
     was_loaded=0
+    stopped=0
     replaced=0
     tmp=''
     launchctl print "$domain/$label" >/dev/null 2>&1 && was_loaded=1
     cleanup() {
         [[ -n $tmp ]] && rm -rf "$tmp"
-        if [[ $mode == install && $was_loaded == 1 && $replaced == 0 && -f $plist ]]; then
+        if [[ $mode == install && $was_loaded == 1 && $stopped == 1 && $replaced == 0 && -f $plist ]]; then
             launchctl bootstrap "$domain" "$plist" 2>/dev/null || true
         fi
     }
@@ -184,10 +203,28 @@ main() {
             echo "install.sh: the project folder's name may hold only letters, digits, '.', '_' and '-', got '$name'." >&2
             exit 1
         }
-        listed=$(printf '%s\n' "$listed" | awk -F '\t' -v n="$name" '$1 != n'; printf '%s\t%s\n' "$name" "$path")
+        # A scaffolder adds without being asked, so it never takes a name another project still uses.
+        local other
+        other=$(printf '%s\n' "$listed" | awk -F '\t' -v n="$name" '$1 == n { print $2; exit }')
+        if ((add_only)) && [[ -n $other && $other != "$path" && -d $other/.git ]]; then
+            echo "install.sh: '$name' is already $other here. To give the name to $path instead, use --project." >&2
+            exit 1
+        fi
+        # One line for a project: a name it was listed under before goes.
+        listed=$(printf '%s\n' "$listed" | P=$path awk -F '\t' -v n="$name" '$1 != n && $2 != ENVIRON["P"]'; printf '%s\t%s\n' "$name" "$path")
     done
     listed=$(printf '%s\n' "$listed" | sed '/^$/d')
 
+    if ((add_only)) && [[ $was_loaded == 1 && -f $dest_dir/projects && -f $dest_dir/phone-keeper.sh ]] &&
+        (($(keeper_version "$dest_dir/phone-keeper.sh") >= $(keeper_version "$src_dir/phone-keeper.sh"))); then
+        printf '%s\n' "$listed" >"$dest_dir/projects.new"
+        mv "$dest_dir/projects.new" "$dest_dir/projects"
+        phone_conf "$label" >"$dest_dir/phone.conf"
+        phone_summary "$dest_dir"
+        exit 0
+    fi
+
+    stopped=1
     launchctl bootout "$domain/$label" 2>/dev/null || true
 
     if [[ $mode == uninstall ]]; then

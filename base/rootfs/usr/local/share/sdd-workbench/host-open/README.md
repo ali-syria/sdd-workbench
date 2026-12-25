@@ -63,6 +63,7 @@ emulator never run together.
 | `macos/install.sh` | Mac, run once by hand | Installs, updates or removes the launchd agent `local.host-open`. Shows you what it will run first. |
 | `macos/test-host-opener.sh` | Mac | Tests of the agent's policy, with `open` stubbed. |
 | `macos/test-phone-keeper.sh` | Mac | Tests of the emulator's and the build's rules, with the emulator stubbed and the build's sandbox real. |
+| `macos/test-install.sh` | Mac | Tests of the installer and its list of projects, in a scratch home with `launchctl` stubbed. |
 | `test-host-open.sh` | anywhere with bash and zsh | Tests of the container-side client against the real agent script, with `curl` and `open` stubbed. |
 
 ## Requirements
@@ -89,7 +90,10 @@ emulator never run together.
    For a project with an Android app, add `--project <its folder on the Mac>` (again for each project; a later
    run adds to the list, and `--forget <name>` takes one off). That is all a new project needs: the emulator,
    the Java 17 and the Node it finds on the Mac serve every project. It is listed under its repository's name
-   (`origin`), or its folder's when it has none.
+   (`origin`), or its folder's when it has none, and is found by its repository's name once it has one.
+   The SDD phone scaffold does this for a new project by itself, with `--add-project`: that adds the project
+   to the list of the helper you have, replaces the helper only when it is older, keeps its port, and never
+   takes a name another project uses.
 
    Read what it shows first (see *Trust* below). It ends with a self-test that opens nothing and should print
    `host-open: agent local.host-open is listening on 127.0.0.1:19876 (log: …/host-open.log).`
@@ -209,7 +213,7 @@ narrows it further.
 | A tab opens, but the page does not load | The Plannotator port is not published to the Mac: see *Requirements*, and check that the port the wrapper picked is inside `DEVCONTAINER_PORT_RANGE`. |
 | Nothing happens and there is no error | The Claude session started before the container had `host-open`, or the container predates the wrapper change. Recreate the container (or `BOOTSTRAP=1 .devcontainer/scripts/up.sh`), start a new session, and check `echo $PLANNOTATOR_BROWSER` in a Bash call. |
 | `/phone/start` says `missing why=…` | What the Mac lacks: the SDK, the virtual phone, Java 17. Install it, then run `install.sh` again, which looks for them. |
-| `/phone/start` says `unknown` | The project is not on the list: `install.sh --project <its folder>`. |
+| `/phone/start` says `unknown` | The project is not on the list: `install.sh --add-project <its folder>`. |
 | The emulator or a build failed | `~/Library/Application Support/host-open/<label>/phone/`: `emulator.log`, `build-<project>.log`. |
 | Something else | The Mac log is `~/Library/Logs/host-open.log`: one line per URL opened or refused. |
 
@@ -227,6 +231,7 @@ It removes only this label's agent and files. Then delete this folder and the `h
 ```bash
 bash .devcontainer/host-open/macos/test-host-opener.sh   # the agent's policy (zsh; nothing is opened)
 bash .devcontainer/host-open/macos/test-phone-keeper.sh  # the emulator and the build (the sandbox is real)
+bash .devcontainer/host-open/macos/test-install.sh       # the installer, in a scratch home
 bash .devcontainer/host-open/test-host-open.sh           # the container-side client against the real agent script
 ```
 

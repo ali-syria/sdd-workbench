@@ -83,6 +83,16 @@ fresh() {
 echo "== the phone"
 fresh
 check "a project that is not listed" 'unknown *' "$(keeper start nobody)"
+git -C "$HOME/shop" remote add origin git@github.com:someone/corner-shop.git
+check "one listed before it had a repository, asked for by its repository's name" 'off' "$(keeper status corner-shop)"
+check "and not by a part of it" 'unknown *' "$(keeper status shop.git)"
+printf '[include]\n\tpath = %s\n' "$WORK/planted" >"$HOME/shop/.git/config.new"
+printf '[remote "origin"]\n\turl = git@github.com:someone/planted.git\n' >"$WORK/planted"
+cp "$HOME/shop/.git/config" "$WORK/config"
+cp "$HOME/shop/.git/config.new" "$HOME/shop/.git/config"
+check "a file its git config includes is not read" 'unknown *' "$(keeper status planted)"
+cp "$WORK/config" "$HOME/shop/.git/config"
+git -C "$HOME/shop" remote remove origin
 check "off" 'off' "$(keeper status shop)"
 check "start starts the job" 'starting owner=keeper' "$(keeper start shop)"
 check "one start" 'kickstart phone' "$(cat "$R/calls")"

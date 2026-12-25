@@ -35,6 +35,9 @@
 set -uo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 077
+# install.sh --add-project reads it: an installed copy with a lower number is replaced, any other is kept.
+# shellcheck disable=SC2034
+KEEPER_VERSION=2
 
 HERE=${PHONE_KEEPER_DIR:-$(cd "$(dirname "$0")" && pwd -P)}
 STATE="$HERE/phone"
@@ -68,7 +71,17 @@ EMULATOR="$SDK/emulator/emulator"
 
 project_path() { # project_path <name>
     [ -f "$PROJECTS" ] || return 1
-    awk -F '\t' -v n="$1" '$1 == n { print $2; found = 1; exit } END { exit !found }' "$PROJECTS"
+    awk -F '\t' -v n="$1" '$1 == n { print $2; found = 1; exit } END { exit !found }' "$PROJECTS" && return 0
+    # A project is often listed before it has a repository on GitHub, under its folder's name, and its
+    # container then asks by the repository's. The file is read as text: the container can write it, so
+    # nothing it includes is followed.
+    local path url
+    while IFS=$'\t' read -r _ path; do
+        url=$(git config --file "$path/.git/config" --no-includes --get remote.origin.url 2>/dev/null) || continue
+        url=$(printf '%s' "$url" | sed -E -e 's#/+$##' -e 's#\.git$##' -e 's#.*[/:]##')
+        [ "$url" = "$1" ] && { printf '%s\n' "$path"; return 0; }
+    done <"$PROJECTS"
+    return 1
 }
 
 valid_project() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && project_path "$1" >/dev/null; }
