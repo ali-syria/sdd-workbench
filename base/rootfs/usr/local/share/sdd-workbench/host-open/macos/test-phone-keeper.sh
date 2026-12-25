@@ -36,6 +36,7 @@ case "\$*" in
     devices) echo 'List of devices attached'; [ -f "$R/device" ] && printf 'emulator-5554\tdevice\n' ;;
     *getprop*) [ -f "$R/booted" ] && echo 1 ;;
     *'emu virtualscene-image wall '*) echo "\${*##* wall }" >>"$R/pictures"; [ -f "$R/deaf" ] || echo OK ;;
+    *'shell reboot -p') echo 'power off' >>"$R/calls"; [ -f "$R/slow" ] || rm -f "$R/phone" "$R/device" "$R/booted" ;;
     *'emu kill') echo 'emu kill' >>"$R/calls"; rm -f "$R/phone" "$R/device" "$R/booted" ;;
 esac
 exit 0
@@ -95,6 +96,14 @@ echo 1 >"$D/phone/lease-at"
 check "a lease that ran out frees it" 'ready *' "$(keeper start gym)"
 check "stop stops it" 'stopped' "$(keeper stop gym)"
 check "off again" 'off' "$(keeper status shop)"
+check "by switching Android off" 'power off' "$(tail -1 "$R/calls")"
+keeper start shop >/dev/null
+touch "$R/device" "$R/booted" "$R/slow"
+keeper stop shop >/dev/null
+check "a start while it switches off waits" 'starting owner=keeper why=it is still switching off' "$(keeper start gym)"
+check "and does not end it" 'power off' "$(tail -1 "$R/calls")"
+rm -f "$R/phone" "$R/device" "$R/booted" "$R/slow"
+check "then it starts" 'starting owner=keeper' "$(keeper start gym)"
 
 fresh
 touch "$R/device" "$R/booted"

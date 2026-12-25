@@ -158,6 +158,10 @@ start() {
         say "building why=the Mac is building an app, and the emulator waits for its memory"
         return
     fi
+    if [ -f "$STATE/stopping" ] && job_running "$LABEL.phone"; then
+        say "starting owner=keeper why=it is still switching off" # and is started by the next request
+        return
+    fi
     state=$(phone_state)
     case $state in
         off)
@@ -195,17 +199,21 @@ start_job() { # start_job <project>: the emulator's job, held for the project
     }
 }
 
-ask_to_stop() {
+# Android itself is switched off, and the emulator ends with it, in under a minute. Its own `emu kill`
+# gives up after 20 seconds and kills it: what was just installed was gone at the next start.
+switch_off() {
     local serial
     serial=$(emulator_serial)
     touch "$STATE/stopping"
-    [ -n "$serial" ] && adb_quick -s "$serial" emu kill >/dev/null 2>&1
+    [ -n "$serial" ] && adb_quick -s "$serial" shell reboot -p >/dev/null 2>&1
 }
 
 stop_emulator() { # only the emulator this keeper started, and now: it never finished booting
-    local i
+    local i serial
     job_running "$LABEL.phone" || return 0
-    ask_to_stop
+    serial=$(emulator_serial)
+    touch "$STATE/stopping"
+    [ -n "$serial" ] && adb_quick -s "$serial" emu kill >/dev/null 2>&1
     for i in 1 2 3 4 5 6; do
         job_running "$LABEL.phone" || return 0
         sleep 0.5
@@ -223,7 +231,7 @@ stop() {
     fi
     rm -f "$STATE/lease" "$STATE/lease-at"
     if job_running "$LABEL.phone"; then
-        ask_to_stop # with no lease left, the job itself ends an emulator that does not
+        switch_off # with no lease left, the job itself ends an emulator that does not
         say "stopped"
     else
         say "left why=this helper did not start the emulator"
@@ -239,7 +247,7 @@ status() {
 }
 
 run_emulator() { # the launchd job
-    local lacks scene code started child serial asked=0
+    local lacks scene code started child asked=0
     lacks=$(ready_to_run)
     [ -z "$lacks" ] || { echo "phone-keeper: $lacks"; exit 1; }
     emulator_listed && { echo "phone-keeper: an emulator is already running"; exit 0; }
@@ -248,7 +256,8 @@ run_emulator() { # the launchd job
     rm -f "$STATE/stopping"
     started=$(now)
     "$ADB" start-server >/dev/null 2>&1
-    "$EMULATOR" -avd "$AVD" -no-audio -no-window -camera-back virtualscene \
+    # No snapshot: one saved as the phone switches off is of a phone that is off, and resuming it never ends.
+    "$EMULATOR" -avd "$AVD" -no-snapshot -no-audio -no-window -camera-back virtualscene \
         -virtualscene-poster "wall=$scene" >"$STATE/emulator.log" 2>&1 &
     child=$!
     trap 'kill -TERM "$child" 2>/dev/null' TERM
@@ -258,11 +267,9 @@ run_emulator() { # the launchd job
         sleep "${PHONE_POLL_SECONDS:-10}"
         [ -n "$(lease_holder)" ] && continue
         touch "$STATE/stopping"
-        # Asked first, as a phone is switched off: a signal can cost the virtual phone its disk.
         if [ $asked -eq 0 ]; then
-            serial=$(emulator_serial)
-            [ -n "$serial" ] && adb_quick -s "$serial" emu kill >/dev/null 2>&1
-        elif [ $asked -ge 3 ]; then
+            switch_off
+        elif [ $asked -ge 9 ]; then
             kill -TERM "$child" 2>/dev/null
         fi
         asked=$((asked + 1))
