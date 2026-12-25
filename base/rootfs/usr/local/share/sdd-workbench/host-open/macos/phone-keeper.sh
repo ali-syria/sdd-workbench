@@ -40,7 +40,7 @@ HERE=${PHONE_KEEPER_DIR:-$(cd "$(dirname "$0")" && pwd -P)}
 STATE="$HERE/phone"
 CONF="$HERE/phone.conf"         # written by install.sh: SDK, JAVA, NODE_BIN, AVD, LABEL
 PROJECTS="$HERE/projects"       # written by install.sh: <name><tab><path>
-LEASE_SECONDS=${PHONE_LEASE_SECONDS:-1800}
+LEASE_SECONDS=${PHONE_LEASE_SECONDS:-7200}
 MIN_FREE_EMULATOR=${PHONE_MIN_FREE_MB:-2048}
 MIN_FREE_BUILD=${PHONE_BUILD_MIN_FREE_MB:-3072}
 BUILD_SECONDS=${PHONE_BUILD_SECONDS:-7200}
@@ -187,9 +187,12 @@ start() {
 
 start_job() { # start_job <project>: the emulator's job, held for the project
     now >"$STATE/started-at"
-    /bin/launchctl kickstart "gui/$(id -u)/$LABEL.phone" >/dev/null 2>&1 ||
-        { say "error why=the job $LABEL.phone would not start; run the helper's install.sh again"; return 1; }
-    take_lease "$1"
+    take_lease "$1" # before the job, which stops an emulator nobody holds
+    /bin/launchctl kickstart "gui/$(id -u)/$LABEL.phone" >/dev/null 2>&1 || {
+        rm -f "$STATE/lease" "$STATE/lease-at"
+        say "error why=the job $LABEL.phone would not start; run the helper's install.sh again"
+        return 1
+    }
 }
 
 stop_emulator() { # only the emulator this keeper started
@@ -231,7 +234,7 @@ status() {
 }
 
 run_emulator() { # the launchd job
-    local lacks scene code started
+    local lacks scene code started child
     lacks=$(ready_to_run)
     [ -z "$lacks" ] || { echo "phone-keeper: $lacks"; exit 1; }
     emulator_listed && { echo "phone-keeper: an emulator is already running"; exit 0; }
@@ -241,7 +244,18 @@ run_emulator() { # the launchd job
     started=$(now)
     "$ADB" start-server >/dev/null 2>&1
     "$EMULATOR" -avd "$AVD" -no-audio -no-window -camera-back virtualscene \
-        -virtualscene-poster "wall=$scene" >"$STATE/emulator.log" 2>&1
+        -virtualscene-poster "wall=$scene" >"$STATE/emulator.log" 2>&1 &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null' TERM
+    # Every `start` renews the lease. A loop that died, or a Mac that slept through its work, renews
+    # nothing, and the emulator gives its memory back by itself.
+    while kill -0 "$child" 2>/dev/null; do
+        sleep "${PHONE_POLL_SECONDS:-10}"
+        [ -n "$(lease_holder)" ] && continue
+        touch "$STATE/stopping"
+        kill -TERM "$child" 2>/dev/null
+    done
+    wait "$child"
     code=$?
     if [ -f "$STATE/stopping" ]; then
         rm -f "$STATE/stopping"
@@ -330,6 +344,13 @@ build_status() {
     say "$line"
 }
 
+failure_of() { # failure_of <log>: Gradle's own reason, else the last thing said
+    local said
+    said=$(grep -A 3 '^\* What went wrong:' "$1" | sed -n '2,3p' | tr '\n' ' ')
+    [ -n "$said" ] || said=$(grep -vE '^[[:space:]]*$' "$1" | tail -1)
+    printf '%s' "$said" | tr -cd '[:print:]' | cut -c1-300
+}
+
 run_build() { # the launchd job: the request file names what to build
     local project commit dir root work state log code
     project=$(sed -n 1p "$STATE/build-request")
@@ -343,12 +364,17 @@ run_build() { # the launchd job: the request file names what to build
     case $work in "$STATE"/work-?*) rm -rf "$work/checkout" ;; *) exit 1 ;; esac
     mkdir -p "$work/home" "$work/tmp" "$work/gradle" "$work/npm" "$work/android"
     write_sandbox "$work/build.sb" "$work" "$root"
+    # Java takes its temporary folder from this property alone on a Mac, never from TMPDIR, and Kotlin
+    # compiles inside Gradle: its own daemon keeps files in the real home folder. These win over the
+    # project's own gradle.properties.
+    printf '%s\n' "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Djava.io.tmpdir=$work/tmp" \
+        'kotlin.compiler.execution.strategy=in-process' 'org.gradle.workers.max=4' >"$work/gradle/gradle.properties"
     # A script of ours, written here each time: the sandboxed build can write its folder.
     write_inner "$STATE/inner-build.sh"
     (
         cd "$work" || exit 97
         exec /usr/bin/env -i PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$work/home" \
-            TMPDIR="$work/tmp" LANG=en_US.UTF-8 CI=1 JAVA_HOME="$JAVA" ANDROID_HOME="$SDK" \
+            TMPDIR="$work/tmp" GRADLE_OPTS="-Djava.io.tmpdir=$work/tmp" LANG=en_US.UTF-8 CI=1 JAVA_HOME="$JAVA" ANDROID_HOME="$SDK" \
             ANDROID_USER_HOME="$work/android" GRADLE_USER_HOME="$work/gradle" npm_config_cache="$work/npm" \
             EXPO_NO_TELEMETRY=1 APP_VARIANT=development GIT_CONFIG_GLOBAL=/dev/null \
             /usr/bin/nice -n 15 /usr/bin/sandbox-exec -f "$work/build.sb" \
@@ -374,7 +400,7 @@ run_build() { # the launchd job: the request file names what to build
         [ $code -ge 128 ] && kind=machine
         grep -qE 'No space left on device|Could not (GET|HEAD) |UnknownHostException|ENOTFOUND|ETIMEDOUT|ECONNRESET|Connection reset|Operation not permitted' "$log" && kind=machine
         printf 'failed commit=%s kind=%s why=%s\n' "$commit" "$kind" \
-            "$(grep -vE '^[[:space:]]*$' "$log" | tail -1 | tr -cd '[:print:]' | cut -c1-200)" >"$state"
+            "$(failure_of "$log")" >"$state"
     fi
     case $work in "$STATE"/work-?*) rm -rf "$work/checkout" "$work/tmp" ;; esac
 }

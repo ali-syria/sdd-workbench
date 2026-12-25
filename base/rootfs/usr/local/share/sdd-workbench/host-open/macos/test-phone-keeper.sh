@@ -139,6 +139,18 @@ keeper run-emulator
 check "the poster layout is ours" 'poster wall' "$(head -1 "$WORK/sdk/emulator/resources/Toren1BD.posters")"
 check "the original is kept" 'original' "$(cat "$WORK/sdk/emulator/resources/Toren1BD.posters.before-sdd")"
 
+echo "== an emulator nobody holds"
+printf '#!/bin/bash\nexec sleep 30\n' >"$WORK/sdk/emulator/emulator"
+fresh
+keeper start shop >/dev/null
+( sleep 1; echo 1 >"$D/phone/lease-at" ) &
+SECONDS=0
+PHONE_POLL_SECONDS=1 keeper run-emulator
+[ "$SECONDS" -lt 15 ]
+check "it is stopped once its lease ran out" 0 $?
+check "and that is not a death" 0 "$(cat "$D/phone/failures")"
+printf '#!/bin/bash\nexit 0\n' >"$WORK/sdk/emulator/emulator"
+
 echo "== the build"
 fresh
 check "none yet" 'none' "$(keeper build-status shop)"
@@ -203,6 +215,9 @@ try "cannot ask the Keychain" "/usr/bin/security list-keychains"
 printf 'echo "src/a.ts: error TS1005"; exit 1\n' >"$WORK/bad"
 inner "$WORK/bad"
 check "the app's own failure is the code's" "failed commit=$COMMIT kind=code why=src/a.ts: error TS1005" "$(run_job)"
+printf 'echo "* What went wrong:"; echo "Execution failed for app:compile."; echo "> cannot find symbol"; echo; echo "6 actionable tasks: 6 executed"; exit 1\n' >"$WORK/bad"
+inner "$WORK/bad"
+check "Gradle's own reason is said" "failed commit=$COMMIT kind=code why=Execution failed for app:compile. > cannot find symbol*" "$(run_job)"
 printf 'echo "No space left on device"; exit 1\n' >"$WORK/bad"
 inner "$WORK/bad"
 check "a full disk is the machine's" "failed commit=$COMMIT kind=machine *" "$(run_job)"

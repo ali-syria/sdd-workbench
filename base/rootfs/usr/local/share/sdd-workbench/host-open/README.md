@@ -37,12 +37,32 @@ memory-probe: "curl -fsS --max-time 3 http://host.docker.internal:19876/free-mem
 An agent installed before this version answers that request `400`, and the guard then reads nothing and holds
 nothing. Run `install.sh` again to update it.
 
+**The Mac's phone (policy 4).** A dev container cannot start an Android emulator: it runs on the Mac. The agent
+does it for the projects you listed when you installed it, so nobody has to be at the keyboard when a loop
+reaches its phone checks:
+
+| Request | What it does |
+|---|---|
+| `GET /phone` | How the emulator is: `off`, `starting`, `ready serial=…`, `low-memory free=… needs=…`, `missing why=…` … |
+| `POST /phone/start` | Starts the emulator with no window, or takes the one that is already running. Asked again, it says how far it is, and renews the project's hold. |
+| `POST /phone/stop` | Stops it, only if the agent started it. One you started yourself is used and never stopped. |
+| `PUT /phone/scene` | The PNG that hangs in front of the emulator's camera (a PNG, at most 8 MB). |
+| `POST /phone/build`, `GET /phone/build`, `GET /phone/build/apk` | Builds one commit of a listed project's Expo app on this Mac, and hands the app file over. |
+
+Each names its project in `X-Project`; a build also names a full commit (`X-Commit`) and the app's directory
+(`X-Directory`). Every answer is one line, `<state> key=value … why=<words>`. One project holds the phone at a
+time. An emulator the agent started is stopped by itself two hours after it was last asked for, so a loop that
+died does not keep the Mac's memory. It starts only with 2 GB free, and a build with 3 GB; a build and the
+emulator never run together.
+
 | File | Runs on | Role |
 |---|---|---|
 | `host-open` | container | The browser Plannotator calls. Copied to `~/.local/bin/host-open` by `scripts/install-plannotator-wrapper.sh`. |
 | `macos/host-opener.sh` | Mac, started by launchd once per connection | Reads the request, applies the policy below, opens the URL, or answers the Mac's free memory. |
+| `macos/phone-keeper.sh` | Mac | The emulator and the app build, as two launchd jobs of their own (`<label>.phone`, `<label>.build`). |
 | `macos/install.sh` | Mac, run once by hand | Installs, updates or removes the launchd agent `local.host-open`. Shows you what it will run first. |
 | `macos/test-host-opener.sh` | Mac | Tests of the agent's policy, with `open` stubbed. |
+| `macos/test-phone-keeper.sh` | Mac | Tests of the emulator's and the build's rules, with the emulator stubbed and the build's sandbox real. |
 | `test-host-open.sh` | anywhere with bash and zsh | Tests of the container-side client against the real agent script, with `curl` and `open` stubbed. |
 
 ## Requirements
@@ -65,6 +85,11 @@ nothing. Run `install.sh` again to update it.
    ```bash
    bash .devcontainer/host-open/macos/install.sh
    ```
+
+   For a project with an Android app, add `--project <its folder on the Mac>` (again for each project; a later
+   run adds to the list, and `--forget <name>` takes one off). That is all a new project needs: the emulator,
+   the Java 17 and the Node it finds on the Mac serve every project. It is listed under its repository's name
+   (`origin`), or its folder's when it has none.
 
    Read what it shows first (see *Trust* below). It ends with a self-test that opens nothing and should print
    `host-open: agent local.host-open is listening on 127.0.0.1:19876 (log: …/host-open.log).`
@@ -137,11 +162,19 @@ The policy is enforced **on the Mac** (the container is the less trusted side) a
 - **The log** (`~/Library/Logs/host-open.log`) keeps no query, no fragment (Plannotator share links carry a
   decryption key there) and no control characters. Past 1 MB it is moved to `host-open.log.1`, one generation, so
   a flood of refusals cannot erase the history.
-- **Every answer carries `X-Host-Open-Policy: 3`**, which `host-open` checks, so an older, weaker agent is noticed.
+- **Every answer carries `X-Host-Open-Policy: 4`**, which `host-open` checks, so an older, weaker agent is noticed.
 - **`GET /free-memory` says one thing: how many MB the Mac has free.** It is held to the same request checks
   (the `Host`, no browser headers), so a web page cannot read it, it opens nothing, and it is not rate limited,
   since the framework reads it about once a minute. A successful read is not logged, so the log stays the list of
   pages opened and requests refused.
+
+- **The phone's requests reach only the projects you listed**, by name. A path, a command or a virtual phone's
+  name is never taken from the request.
+- **A build runs the project's own code on your Mac** (its `npm` packages, Expo's plugins, Gradle), so it runs
+  under `sandbox-exec`, from a clean clone of the named commit and with an empty environment. It can write only
+  its own work folder, and cannot read your home folder's keys, your other projects or your Keychain, open an
+  app, or reach the emulator. It uses the network, since it downloads packages. It is the last of the ways an
+  app is built (Expo and GitHub come first); leave a project off the list and the Mac builds nothing for it.
 
 What it does **not** protect against: the agent has no authentication, so **any container on this Mac, and any
 local process, can ask it** to open a `localhost` page in the allowed range. A container can run a server on a
@@ -175,6 +208,9 @@ narrows it further.
 | `install.sh` says the port is already in use | Another agent holds it, often one installed earlier under another label (`com.blu.host-open`). Replace it (see *Setup*), or choose another port: `HOST_OPEN_PORT=19877 bash …/install.sh`, and set the same value in `.devcontainer/.env`. |
 | A tab opens, but the page does not load | The Plannotator port is not published to the Mac: see *Requirements*, and check that the port the wrapper picked is inside `DEVCONTAINER_PORT_RANGE`. |
 | Nothing happens and there is no error | The Claude session started before the container had `host-open`, or the container predates the wrapper change. Recreate the container (or `BOOTSTRAP=1 .devcontainer/scripts/up.sh`), start a new session, and check `echo $PLANNOTATOR_BROWSER` in a Bash call. |
+| `/phone/start` says `missing why=…` | What the Mac lacks: the SDK, the virtual phone, Java 17. Install it, then run `install.sh` again, which looks for them. |
+| `/phone/start` says `unknown` | The project is not on the list: `install.sh --project <its folder>`. |
+| The emulator or a build failed | `~/Library/Application Support/host-open/<label>/phone/`: `emulator.log`, `build-<project>.log`. |
 | Something else | The Mac log is `~/Library/Logs/host-open.log`: one line per URL opened or refused. |
 
 ## Uninstall
@@ -190,7 +226,8 @@ It removes only this label's agent and files. Then delete this folder and the `h
 
 ```bash
 bash .devcontainer/host-open/macos/test-host-opener.sh   # the agent's policy (zsh; nothing is opened)
+bash .devcontainer/host-open/macos/test-phone-keeper.sh  # the emulator and the build (the sandbox is real)
 bash .devcontainer/host-open/test-host-open.sh           # the container-side client against the real agent script
 ```
 
-Run both after changing either side.
+Run all three after changing either side.

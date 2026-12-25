@@ -177,7 +177,9 @@ main() {
             echo "install.sh: --project needs the folder of a git checkout." >&2
             exit 1
         }
-        name=$(basename "$path")
+        # Its repository's name, as the container knows it too: there every checkout is /workspace.
+        name=$(git -C "$path" remote get-url origin 2>/dev/null | sed -E -e 's#/+$##' -e 's#\.git$##' -e 's#.*[/:]##' || true)
+        [[ -n $name ]] || name=$(basename "$path")
         [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
             echo "install.sh: the project folder's name may hold only letters, digits, '.', '_' and '-', got '$name'." >&2
             exit 1
